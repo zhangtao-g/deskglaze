@@ -1,0 +1,33 @@
+name: build-gpu
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: 运行测试
+        run: .github/test.ps1
+      - name: 构建最优性能 Release (x64)
+        run: cargo build --release --locked
+      - name: 打包上传产物
+        run: |
+          $d = "DeskGlaze"
+          New-Item -ItemType Directory $d -Force | Out-Null
+          Copy-Item target/release/deskglaze.exe, LICENSE, dist/*.cmd $d
+          Compress-Archive -Path $d -DestinationPath "DeskGlaze-gpu-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeskGlaze-gpu-x64
+          path: DeskGlaze-gpu-x64.zip
+          retention-days: 30
+          if-no-files-found: error

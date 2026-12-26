@@ -1,5 +1,5 @@
-//! 绘图层：软件 Direct2D 画到分层窗口（不加载显卡驱动，省内存），
-//! 毛玻璃由下方独立窗口的系统合成器完成（DWM 模糊，本进程不参与）。
+//! 绘图层：硬件 GPU Direct2D 1.1（D3D11 硬件优先，无显卡环境自动回退 WARP），
+//! 渲染到 GDI 兼容的 GPU 纹理后直出分层窗口；毛玻璃由下方独立窗口的系统合成器完成（DWM 模糊）。
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::{implement, w, Interface, Result, HSTRING, PCWSTR};
@@ -7,9 +7,12 @@ use windows::System::DispatcherQueueController;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface, IDXGISurface1};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
@@ -45,8 +48,11 @@ pub static CUT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync
 const CRISP_MAX: f32 = 18.0;
 
 pub struct Gfx {
+    d3d: ID3D11Device,
+    dc: ID2D1DeviceContext,
     dw: IDWriteFactory,
-    rt: ID2D1DCRenderTarget,
+    rt: ID2D1RenderTarget,
+    pub gpu_hw: bool,
     brush: ID2D1SolidColorBrush,
     /// ≤18px 用 DEFAULT 让中英文字体各自遵循内嵌规则（微软雅黑纵向贴像素、Segoe UI Variable 对称平滑），常规字略增对比度、粗体克制防发堵；大字和图标保持默认
     p_text: IDWriteRenderingParams,
@@ -101,14 +107,42 @@ pub struct Gfx {
 impl Gfx {
     pub fn new() -> Result<Gfx> {
         unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let mut d3d = None;
+            let gpu_hw = match D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            ) {
+                Ok(()) if d3d.is_some() => true,
+                _ => {
+                    d3d = None;
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_WARP,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut d3d),
+                        None,
+                        None,
+                    )?;
+                    false
+                }
+            };
+            let d3d = d3d.ok_or_else(windows::core::Error::empty)?;
+            let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dxgi_dev: IDXGIDevice = d3d.cast()?;
+            let d2d_dev: ID2D1Device = d2d.CreateDevice(&dxgi_dev)?;
+            let dc: ID2D1DeviceContext = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let rt: ID2D1RenderTarget = dc.cast()?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let rt = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0, dpiY: 96.0,
-                ..Default::default()
-            })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let p_smooth = dw.CreateRenderingParams()?;
             let p_text = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_DEFAULT)?;
@@ -120,7 +154,9 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            #[cfg(not(test))]
+            crate::config::log(if gpu_hw { "渲染器: GPU 硬件加速 (D3D11 + Direct2D 1.1)" } else { "渲染器: WARP 软件回退 (D3D11 + Direct2D 1.1)" });
+            Ok(Gfx { d3d, dc, fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, gpu_hw, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -658,11 +694,59 @@ unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
 
 struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, /** 真·液态玻璃：画布与画刷；当前是否在用 */ pane: Option<(crate::lens::Pane, CompositionBrush)>, live: std::cell::Cell<bool>, /** 多张分离的玻璃卡片 */ cards: RefCell<Vec<(SpriteVisual, RectangleClip)>> }
 
+/// GPU 硬件渲染表面：D3D11 GDI 兼容纹理 + Direct2D 1.1 目标位图
+struct GpuSurf {
+    _tex: ID3D11Texture2D,
+    dxgi: IDXGISurface1,
+    bmp: ID2D1Bitmap1,
+    w: i32,
+    h: i32,
+}
+
+impl GpuSurf {
+    fn new(g: &Gfx, w: i32, h: i32) -> Result<GpuSurf> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w as u32,
+                Height: h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
+            };
+            let mut tex = None;
+            g.d3d.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex = tex.ok_or_else(windows::core::Error::empty)?;
+            let dxgi_surf: IDXGISurface = tex.cast()?;
+            let dxgi: IDXGISurface1 = tex.cast()?;
+            let bp = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let bmp = g.dc.CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&bp))?;
+            Ok(GpuSurf { _tex: tex, dxgi, bmp, w, h })
+        }
+    }
+}
+
 /// 一块屏幕表面 = 内容分层窗口 + 可选的毛玻璃窗口
 pub struct Surface {
     pub hwnd: HWND,
     dc: HDC,
     bmp: HBITMAP,
+    gpu: RefCell<Option<GpuSurf>>,
+    /// 最新一帧在 GPU 纹理中（为 false 时在 CPU DIB self.dc 中，如 poke / patch）
+    gpu_front: std::cell::Cell<bool>,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -752,7 +836,7 @@ impl Surface {
             if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { crate::lens::hide(h, true); } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), gpu: RefCell::new(None), gpu_front: std::cell::Cell::new(false), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -789,6 +873,8 @@ impl Surface {
     pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
             if (w, h) != (self.w, self.h) || self.bmp.is_invalid() {
+                *self.gpu.borrow_mut() = None;
+                self.gpu_front.set(false);
                 let bi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
                     ..Default::default()
@@ -921,13 +1007,24 @@ impl Surface {
             if let Some(g) = &self.acrylic { g.fade(self.base.get() * a); }
             // 像素没变，只报一个点，免得每帧把整张图再交一遍
             let (b, size, from, dirty) = (self.blend(255), SIZE { cx: self.w, cy: self.h }, POINT::default(), RECT { left: 0, top: 0, right: 1, bottom: 1 });
+            if self.gpu_front.get() {
+                let g = self.gpu.borrow();
+                if let Some(gpu) = g.as_ref().filter(|s| s.w == self.w && s.h == self.h) {
+                    if let Ok(hdc) = gpu.dxgi.GetDC(false) {
+                        let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: hdc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: &dirty, ..Default::default() };
+                        let _ = UpdateLayeredWindowIndirect(self.hwnd, &u);
+                        let _ = gpu.dxgi.ReleaseDC(None);
+                        return;
+                    }
+                }
+            }
             let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: &dirty, ..Default::default() };
             let _ = UpdateLayeredWindowIndirect(self.hwnd, &u);
         }
     }
     /// 窗口马上要销毁：把画面和玻璃移到一个鼠标穿透、不抢焦点的新窗口上，自己只剩空壳
     pub fn ghost(&mut self) -> Option<Surface> {
-        if self.w <= 0 || self.h <= 0 || self.bmp.is_invalid() { return None; }
+        if self.w <= 0 || self.h <= 0 || (self.bmp.is_invalid() && self.gpu.borrow().is_none()) { return None; }
         unsafe {
             let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
             let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None).ok()?.into()), None).ok()?;
@@ -935,12 +1032,25 @@ impl Surface {
             for k in [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_EXCLUDED_FROM_PEEK] { let _ = DwmSetWindowAttribute(hwnd, k, &on as *const _ as _, 4); }
             if self.glass.as_ref().is_some_and(|g| g.pane.is_some()) { crate::lens::hide(hwnd, true); }
             let g = Surface {
-                hwnd, dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
+                hwnd, dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), gpu: RefCell::new(self.gpu.borrow_mut().take()), gpu_front: std::cell::Cell::new(self.gpu_front.replace(false)), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(), liquid: self.liquid.clone(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
                 shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
             };
-            let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA);
+            let mut presented = false;
+            if g.gpu_front.get() {
+                let gb = g.gpu.borrow();
+                if let Some(gpu) = gb.as_ref().filter(|s| s.w == g.w && s.h == g.h) {
+                    if let Ok(hdc) = gpu.dxgi.GetDC(false) {
+                        let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(hdc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA);
+                        let _ = gpu.dxgi.ReleaseDC(None);
+                        presented = true;
+                    }
+                }
+            }
+            if !presented {
+                let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA);
+            }
             #[cfg(feature = "shot")]
             if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return Some(g); }
             // 紧贴在原窗口下面出现，原窗口随后销毁，中间没有空档。设置窗口不置顶：放到最上面，免得被接过焦点的窗口盖住
@@ -956,28 +1066,72 @@ impl Surface {
     }
 
     pub fn draw_a(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) { self.draw_in(g, alpha, None, f) }
-    /// part 有值时只重画这一块，其余留着上一帧的；窗口软件绘制，耗时与面积成正比
-    pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) { self.draw_then(g, alpha, part, f, |_, _, _| {}) }
+    /// part 有值时只重画这一块，其余留着上一帧的；硬件 GPU Direct2D 绘制并按脏矩形提交
+    pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) {
+        self.draw_then_if(g, alpha, part, f, |_| false, |_, _, _| {})
+    }
     /// f 画完、交给系统之前，由 then 再直接改一遍像素；f 返回的东西转交给 then，见 bits
     pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
+        self.draw_then_if(g, alpha, part, f, |_| true, then)
+    }
+    /// 与 draw_then 相同，但仅当 need(&t) 为真时才同步像素到 CPU 位图，其余帧走纯 GPU 零拷贝快速路径
+    pub fn draw_then_if<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, need: impl FnOnce(&T) -> bool, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
         if self.w <= 0 || self.h <= 0 { return; }
         unsafe {
-            if g.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h }).is_err() { return; }
+            {
+                let mut slot = self.gpu.borrow_mut();
+                if slot.as_ref().is_none_or(|s| s.w != self.w || s.h != self.h) {
+                    *slot = GpuSurf::new(g, self.w, self.h).ok();
+                }
+            }
+            let gb = self.gpu.borrow();
+            let Some(gpu) = gb.as_ref() else { return };
+            let Ok(img) = gpu.bmp.cast::<ID2D1Image>() else { return };
+            g.dc.SetTarget(&img);
             g.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
             g.rt.BeginDraw();
             g.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
             // 对齐到整像素，边上才不会留下半透明的缝
             let s = self.scale;
-            let part = part.map(|r| { let (x, y) = ((r.x * s).floor() / s, (r.y * s).floor() / s); R::new(x, y, ((r.x + r.w) * s).ceil() / s - x, ((r.y + r.h) * s).ceil() / s - y) });
-            if part.is_some() { g.clip(part); }
+            let dirty_px = part.map(|r| {
+                let (x0, y0) = ((r.x * s).floor(), (r.y * s).floor());
+                let (x1, y1) = (((r.x + r.w) * s).ceil(), ((r.y + r.h) * s).ceil());
+                (
+                    R::new(x0 / s, y0 / s, (x1 - x0) / s, (y1 - y0) / s),
+                    RECT { left: (x0 as i32).max(0), top: (y0 as i32).max(0), right: (x1 as i32).min(self.w), bottom: (y1 as i32).min(self.h) },
+                )
+            });
+            if let Some((clip_r, _)) = dirty_px { g.clip(Some(clip_r)); }
             g.rt.Clear(Some(&rgba(0, 0.0)));
             let t = f(g);
-            if part.is_some() { g.clip(None); }
+            if dirty_px.is_some() { g.clip(None); }
             let _ = g.rt.EndDraw(None, None);
-            self.bits(|px, size| then(t, px, size));
+            g.dc.SetTarget(None);
+
             let b = self.blend(alpha);
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&self.pos()), Some(&SIZE { cx: self.w, cy: self.h }),
-                Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
+            let at = self.pos();
+            let size = SIZE { cx: self.w, cy: self.h };
+            let from = POINT::default();
+            if need(&t) {
+                if let Ok(hdc) = gpu.dxgi.GetDC(false) {
+                    let _ = BitBlt(self.dc, 0, 0, self.w, self.h, Some(hdc), 0, 0, SRCCOPY);
+                    let _ = gpu.dxgi.ReleaseDC(None);
+                }
+                self.bits(|px, sz| then(t, px, sz));
+                self.gpu_front.set(false);
+                let _ = UpdateLayeredWindow(self.hwnd, None, Some(&at), Some(&size),
+                    Some(self.dc), Some(&from), COLORREF(0), Some(&b), ULW_ALPHA);
+            } else if let Ok(hdc) = gpu.dxgi.GetDC(false) {
+                self.gpu_front.set(true);
+                if let Some((_, rc)) = dirty_px.filter(|(_, rc)| rc.left < rc.right && rc.top < rc.bottom) {
+                    let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: hdc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: &rc, ..Default::default() };
+                    let _ = UpdateLayeredWindowIndirect(self.hwnd, &u);
+                } else {
+                    let _ = UpdateLayeredWindow(self.hwnd, None, Some(&at), Some(&size),
+                        Some(hdc), Some(&from), COLORREF(0), Some(&b), ULW_ALPHA);
+                }
+                let _ = gpu.dxgi.ReleaseDC(None);
+            }
         }
         if !self.shown.get() { self.show(true); }
     }
@@ -1028,6 +1182,17 @@ impl Surface {
     /// 自检用：存为带透明度的 BMP，玻璃参数写在旁边的 txt，由脚本合成到壁纸上
     #[cfg(feature = "shot")]
     pub fn save(&self, path: &std::path::Path) {
+        if self.gpu_front.get() {
+            let gb = self.gpu.borrow();
+            if let Some(gpu) = gb.as_ref().filter(|s| s.w == self.w && s.h == self.h) {
+                unsafe {
+                    if let Ok(hdc) = gpu.dxgi.GetDC(false) {
+                        let _ = BitBlt(self.dc, 0, 0, self.w, self.h, Some(hdc), 0, 0, SRCCOPY);
+                        let _ = gpu.dxgi.ReleaseDC(None);
+                    }
+                }
+            }
+        }
         let mut bm = BITMAP::default();
         let n = (self.w * self.h * 4) as usize;
         let px = unsafe {

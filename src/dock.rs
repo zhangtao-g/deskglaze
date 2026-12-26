@@ -707,7 +707,7 @@ impl App {
         let still = slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
         let apart = self.busy && still;
         let (mut runs, mut spots) = (vec![], vec![]);
-        surf.draw_then(&self.g, 255, None, |g| {
+        surf.draw_then_if(&self.g, 255, None, |g| {
             let mut tags = vec![];
             if slide > h { return tags; }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
@@ -814,7 +814,7 @@ impl App {
             #[cfg(feature = "shot")]
             drawn(0);
             tags
-        }, |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
+        }, |tags| !tags.is_empty(), |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
         self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
