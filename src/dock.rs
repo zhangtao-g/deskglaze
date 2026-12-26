@@ -706,10 +706,9 @@ impl App {
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
         let apart = self.busy && still;
-        let (mut runs, mut spots) = (vec![], vec![]);
-        surf.draw_then_if(&self.g, 255, None, |g| {
-            let mut tags = vec![];
-            if slide > h { return tags; }
+        let mut runs = vec![];
+        surf.draw(&self.g, |g| {
+            if slide > h { return; }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
             if pos == 0 { g.origin.set(Some((ox, oy, s))); }
             g.plate(out(plate), rad, (c.style, c.alpha));
@@ -769,10 +768,10 @@ impl App {
                 }
                 // 应用给的角标图：和系统任务栏一样叠在右下角，有进度条时放在它上面
                 let own = it.wins.iter().find_map(|h| tk.get(h).filter(|t| t.pic != 0).and_then(|_| pics.get(h)).map(|q| (*h, q)));
-                if let Some((hw, q)) = own {
+                if let Some((_hw, q)) = own {
                     let n = r.h * 0.44;
                     let b = R::new(r.x + r.w - n * 0.9, r.y + r.h * if p.is_some() { 0.78 } else { 1.04 } - n, n, n);
-                    if still { tags.push((hw, q.clone(), b)); } else if let Some(k) = g.bitmap(q.size, &q.px) { g.image(&k, b, op); }
+                    if let Some(k) = g.bitmap(q.size, &q.px) { g.image(&k, b, op); }
                 }
                 // 角标：标题未读数 > 应用设置的叠加图标（没有图可画时；浏览器的是账号头像，不算）/ 请求注意
                 let n = it.wins.iter().filter_map(|h| wins.iter().find(|w| w.hwnd == *h)).find_map(|w| unread(&w.title));
@@ -813,9 +812,27 @@ impl App {
             }
             #[cfg(feature = "shot")]
             drawn(0);
-            tags
-        }, |tags| !tags.is_empty(), |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
-        self.dock.spots = spots;
+        });
+        self.dock.spots.clear();
+        // DirectComposition 模式下精确限定 Dock 命中区域，让上方空白透明区点击完全穿透到下层应用
+        if slide > h {
+            self.dock.surf.hit_rect(Some(R::new(0.0, 0.0, 0.0, 0.0)));
+        } else {
+            let mut hb = out(plate).inset(-14.0);
+            for (i, r) in rects.iter().enumerate() {
+                let mut q = *r;
+                q.x += off[i];
+                let q = out(q).inset(-6.0);
+                let (x0, y0) = (hb.x.min(q.x), hb.y.min(q.y));
+                let (x1, y1) = ((hb.x + hb.w).max(q.x + q.w), (hb.y + hb.h).max(q.y + q.h));
+                hb = R::new(x0, y0, x1 - x0, y1 - y0);
+            }
+            if hover.is_some() && !menu_open && c.labels {
+                let top_pad = if pos == 0 { 42.0 } else { 0.0 };
+                hb = R::new(hb.x, (hb.y - top_pad).max(0.0), hb.w, hb.h + top_pad);
+            }
+            self.dock.surf.hit_rect(Some(hb));
+        }
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
     }
