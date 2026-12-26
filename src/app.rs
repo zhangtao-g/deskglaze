@@ -978,23 +978,24 @@ impl App {
             for h in cand { self.shots.insert(h, now); tasks::shoot(h); }
             return;
         }
-        // 优先补齐所有尚无预览帧的可见窗口，避免 3 号以后的窗口最小化时没有缓存
+        // 优先补齐尚无预览帧的可见窗口；对截屏失败/防截屏窗口做 30 秒退避，避免每 3 秒反复重试空转 CPU
         let mut missing = false;
         for &h in &cand {
-            if !tasks::has_shot(h) && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_millis() >= 3000) {
+            if !tasks::has_shot(h) && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_secs() >= 30) {
                 self.shots.insert(h, now);
                 tasks::shoot(h);
                 missing = true;
             }
         }
         if missing { return; }
+        // 非最小化窗口悬停时直接走 DWM GPU 实时缩略图，后台静态快照仅作最小化兜底：45 秒轮询 1 扇，极大降低 CPU
         let n = cand.len();
         self.shot_i %= n;
         let mut taken = 0;
         for i in 0..n {
-            if taken == 2 { break; }
+            if taken == 1 { break; }
             let h = cand[(self.shot_i + i) % n];
-            if self.shots.get(&h).is_some_and(|t| now.duration_since(*t).as_millis() < 3000) { continue; }
+            if self.shots.get(&h).is_some_and(|t| now.duration_since(*t).as_secs() < 45) { continue; }
             self.shots.insert(h, now);
             tasks::shoot(h);
             taken += 1;

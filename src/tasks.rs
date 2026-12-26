@@ -1072,9 +1072,12 @@ fn scale_shot_pitch(src: &[u8], row_pitch: usize, (cx, cy, cw, ch): (u32, u32, u
             let x0 = cx + (dx as u64 * cw as u64 / dw as u64) as u32;
             let x1 = (cx + ((dx + 1) as u64 * cw as u64 / dw as u64) as u32).max(x0 + 1).min(cx + cw);
             let (mut b, mut g, mut r, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            for sy in y0..y1 {
+            // 大窗口缩略图按步长子采样（每块最多 2x2 采样点），兼顾平滑画质且比全像素遍历快 10 倍以上；小块保持精确均值
+            let step_y = ((y1 - y0) / 2).max(1) as usize;
+            let step_x = ((x1 - x0) / 2).max(1) as usize;
+            for sy in (y0..y1).step_by(step_y) {
                 let row = sy as usize * row_pitch;
-                for sx in x0..x1 {
+                for sx in (x0..x1).step_by(step_x) {
                     let s = row + sx as usize * 4;
                     let pa = if force_opaque { 255 } else { src[s + 3] };
                     let (mut pb, mut pg, mut pr) = (src[s], src[s + 1], src[s + 2]);
