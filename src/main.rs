@@ -393,6 +393,11 @@ fn main() {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if !migrate::run() { return; }
+        // 提升主界面进程优先级为高于正常，避免无焦点 Dock/顶栏在大小核 CPU 高负载时被压到小核掉帧
+        let _ = windows::Win32::System::Threading::SetPriorityClass(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            windows::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS,
+        );
         if args.first().is_some_and(|a| a == autostart::ARG) { autostart::wait_shell(); }
         config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
