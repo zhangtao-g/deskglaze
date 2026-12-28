@@ -869,6 +869,34 @@ fn appsfolder_exe(t: &str) -> Option<String> {
     }
 }
 
+/// 解析应用目标对应的本地文件路径，用于右键「打开文件位置」；UWP 商店应用等无本地路径时返回 None
+pub fn reveal_path(t: &str) -> Option<String> {
+    if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
+        if a.contains('!') { return None; }
+        let p = unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(t), None).ok().and_then(|it| {
+                let raw = it.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+                let s = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0 as _));
+                s
+            })
+        };
+        if let Some(path) = p.map(|s| env_path(&s)).filter(|s| !s.is_empty() && std::path::Path::new(s).exists()) {
+            return Some(path);
+        }
+        let fallback = env_path(a);
+        if std::path::Path::new(&fallback).exists() {
+            return Some(fallback);
+        }
+        return None;
+    }
+    let path = env_path(t);
+    if !path.is_empty() && std::path::Path::new(&path).exists() {
+        return Some(path);
+    }
+    None
+}
+
 /// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
 pub fn aumid_exe(aumid: &str) -> Option<String> {
     if aumid.is_empty() || aumid.contains('!') { return None; }
@@ -1032,6 +1060,31 @@ pub fn launch(target: &str, args: &str) {
     });
 }
 
+/// 托盘图标属于 exe，要打开它的界面时该启动哪个。apps 是开始菜单里各应用的程序路径：
+/// 有它自己就是它；没有时，同一个文件夹里正好只有一个应用，那就是它的主程序；拿不准的仍用它自己
+fn tray_main<'a>(exe: &'a str, apps: &'a [String]) -> &'a str {
+    if apps.iter().any(|a| a.eq_ignore_ascii_case(exe)) { return exe; }
+    let dir = |p: &str| p.rsplit_once('\\').map(|x| x.0.to_lowercase()).unwrap_or_default();
+    let d = dir(exe);
+    let win = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()).to_lowercase();
+    // 系统文件夹里的程序彼此无关
+    if d.is_empty() || d == win || d.starts_with(&format!("{win}\\")) { return exe; }
+    let mut same = apps.iter().filter(|a| a.to_lowercase().ends_with(".exe") && dir(a) == d);
+    match same.next() { Some(a) if same.all(|b| b.eq_ignore_ascii_case(a)) => a, _ => exe }
+}
+/// 打开托盘图标对应的应用。应用列表平时不在内存里，现查；要问 Shell，放在工作线程
+pub fn open_tray_app(exe: String) {
+    // 和 launch 一样，趁刚收到点击先放行前台权限
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        // 带参数的入口（如「火绒日志」）没有 exe，不算主程序
+        let apps: Vec<String> = all_apps().iter().filter(|a| a.tier == 0 && !a.exe.is_empty()).filter_map(|a| reveal_path(&a.target)).collect();
+        launch(tray_main(&exe, &apps), "");
+        unsafe { CoUninitialize(); }
+    });
+}
+
 pub fn recycle(files: &[String], ui: HWND) {
     let mut from: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     from.push(0);
@@ -1112,6 +1165,13 @@ pub fn gone(p: &str) -> bool {
     b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !std::path::Path::new(p).exists()
 }
 pub fn all_apps() -> Vec<crate::launcher::Item> {
+    let mut v: Vec<_> = app_list().into_iter().map(|x| x.0).collect();
+    v.sort_by_key(|a| a.name.to_lowercase());
+    v.dedup_by(|a, b| a.target == b.target);
+    v
+}
+/// (应用, 指向的程序, 参数)
+pub fn app_list() -> Vec<(crate::launcher::Item, String, String)> {
     let mut v = vec![];
     unsafe {
         let Ok(f): windows::core::Result<IShellItem> = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None) else { return vec![] };
@@ -1133,10 +1193,17 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
         }
     }
     crate::launcher::demote(&mut v);
-    let mut v: Vec<_> = v.into_iter().map(|x| x.0).collect();
-    v.sort_by_key(|a| a.name.to_lowercase());
-    v.dedup_by(|a, b| a.target == b.target);
     v
+}
+/// 快捷方式的信息；文件不在时为 None
+pub fn link_info(f: &str) -> Option<crate::startpins::Link> {
+    if !std::path::Path::new(f).is_file() { return None; }
+    unsafe {
+        let it: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(f), None).ok()?;
+        let own = |p: PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s };
+        let prop = |k: &PROPERTYKEY| it.GetString(k).map(own).unwrap_or_default();
+        Some((it.GetDisplayName(SIGDN_NORMALDISPLAY).map(own).ok()?, prop(&PKEY_AppUserModel_ID), prop(&PKEY_Link_TargetParsingPath), prop(&PKEY_Link_Arguments)))
+    }
 }
 
 const SHOT_W: u32 = 448;
@@ -2108,5 +2175,30 @@ mod prog_tests {
         let (n, o) = r.unwrap();
         assert_eq!((n, o.len()), (32, px.len()));
         assert!(o.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 2));
+    }
+
+    #[test]
+    fn tray_program_opens_its_main_program() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (tray, main) = ("C:\\Program Files\\Huorong\\Sysdiag\\bin\\HipsTray.exe", "C:\\Program Files\\Huorong\\Sysdiag\\bin\\HipsMain.exe");
+        // 同一个程序有两个入口也算一个
+        assert_eq!(tray_main(tray, &v(&["C:\\a\\b.exe", main, &main.to_uppercase()])), main);
+        // 开始菜单里就是它自己；旁边有好几个应用；一个也没有：都用它自己
+        assert_eq!(tray_main(tray, &v(&[main, tray])), tray);
+        assert_eq!(tray_main(tray, &v(&[main, "C:\\Program Files\\Huorong\\Sysdiag\\bin\\Other.exe"])), tray);
+        assert_eq!(tray_main(tray, &v(&["C:\\a\\b.exe"])), tray);
+        let sys = format!("{}\\System32\\", std::env::var("SystemRoot").unwrap());
+        let (a, b) = (format!("{sys}x.exe"), format!("{sys}notepad.exe"));
+        assert_eq!(tray_main(&a, &[b]), a);
+    }
+
+    #[test]
+    fn reveal_path_resolves_local_and_skips_uwp() {
+        assert_eq!(reveal_path("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);
+        assert_eq!(reveal_path("shell:AppsFolder\\nonexistent-app-id-12345"), None);
+        let exe = std::env::current_exe().unwrap();
+        let exe_s = exe.to_string_lossy().into_owned();
+        assert_eq!(reveal_path(&exe_s), Some(exe_s.clone()));
+        assert_eq!(reveal_path(&format!("shell:AppsFolder\\{exe_s}")), Some(exe_s));
     }
 }

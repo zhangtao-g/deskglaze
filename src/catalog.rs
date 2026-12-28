@@ -13,13 +13,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const BIG: usize = 24 << 20;
-/// 一个插件解压后最多多少：旧插件 20 个文件，每个 1 MB
+/// 一个插件解压后总共最多多少；单个文件不另外限制
 const TOTAL: usize = 20 << 20;
-const PERMS: [&str; 6] = ["net", "run", "window", "media", "layer", "layout"];
-const CAPS: [&str; 8] = ["js", "run", "external-open", "control", "replaces", "search", "theme", "slot"];
+const PERMS: [&str; 7] = ["net", "run", "window", "media", "layer", "layout", "ipc"];
+const CAPS: [&str; 9] = ["js", "run", "external-open", "control", "replaces", "search", "theme", "slot", "icons"];
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct StoreDoc { top: Option<String>, categories: Vec<Category>, pub plugins: Vec<Item>, revoked: Vec<Revoked> }
+pub struct StoreDoc { top: Option<String>, /** 精选，按先后 */ #[serde(default)] featured: Vec<String>, /** 安装次数 */ #[serde(default)] installs: BTreeMap<String, u64>, categories: Vec<Category>, pub plugins: Vec<Item>, revoked: Vec<Revoked> }
 #[derive(Clone, Debug, Deserialize)]
 struct Category { name: String, en: String }
 #[derive(Clone, Debug, Deserialize)]
@@ -61,7 +61,7 @@ impl Release {
         let mut names = HashSet::new();
         // 包名里有 40 位的提交号，比普通文件名长
         let pack = self.package.name.strip_suffix(".zip").is_some_and(|n| n.len() <= 120 && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))) && self.package.size <= BIG && hex(&self.package.sha256, 64);
-        from && pack && (1..=20).contains(&self.files.len()) && self.files.iter().all(|f| f.ok(1 << 20) && names.insert(f.name.to_ascii_lowercase())) && names.contains("plugin.ini")
+        from && pack && (1..=20).contains(&self.files.len()) && self.files.iter().try_fold(0usize, |a, f| a.checked_add(f.size)).is_some_and(|n| n <= TOTAL) && self.files.iter().all(|f| f.ok(TOTAL) && names.insert(f.name.to_ascii_lowercase())) && names.contains("plugin.ini")
     }
     /// 这个程序能用
     fn fits(&self) -> bool { !plugin::above(self.api) && self.min_app.as_ref().is_none_or(|v| crate::update::ver(v).is_some_and(|v| v <= crate::update::mine())) && self.permissions.iter().all(|p| PERMS.contains(&p.as_str())) && self.capabilities.iter().all(|p| CAPS.contains(&p.as_str())) }
@@ -110,7 +110,7 @@ impl StoreDoc {
             Some(Entry {
                 id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 100), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
                 run: r.capabilities.iter().any(|c| c == "run"), version: plugin::ver(r.version.as_deref().unwrap_or("")), api: r.api, old: !r.fits(),
-                perms: plugin::perms(&r.permissions.join(",")), files: r.files.iter().map(Asset::file).collect(), icon: picture(&r.icon), preview: picture(&r.preview), have: Have::No,
+                best: self.featured.iter().position(|x| *x == p.id), installs: self.installs.get(&p.id).copied().unwrap_or(0), touched: false, perms: plugin::perms(&r.permissions.join(",")), files: r.files.iter().map(Asset::file).collect(), icon: picture(&r.icon), preview: picture(&r.preview), have: Have::No,
                 pick: Some(Pick { source: r.source.clone(), pack: r.package.file(), caps: r.capabilities.clone(), more: vec![] }),
             })
         }).collect()
@@ -143,15 +143,19 @@ impl Receipt {
         Receipt { id: e.id.clone(), version: e.version.clone(), repo: p.repo().into(), package: p.pack.sha.clone(), files: e.files.iter().map(|f| (f.name.clone(), f.sha.clone())).collect(), permissions: e.perms.clone(), capabilities: p.caps.clone(), backup, at: dist::now() }
     }
     /// 装好以后没有动过
-    fn intact(&self, root: &Path) -> bool { let d = home(root, &self.id); self.files.iter().all(|(n, s)| std::fs::read(d.join(n)).is_ok_and(|b| store::sha(&b) == *s)) }
+    fn intact(&self, root: &Path) -> bool { let d = home(root, &self.id); self.files.iter().all(|(n, s)| store::fits(&d.join(n), s)) }
 }
 /// 装着的与选中的版本是什么关系；同时算出多要了哪些权限
 pub fn compare(root: &Path, e: &mut Entry) -> Have {
     let d = home(root, &e.id);
+    e.touched = false;
     if let Some(p) = &mut e.pick { p.more.clear(); }
     if !d.join("plugin.ini").is_file() { return Have::No; }
-    if e.files.iter().all(|f| std::fs::read(d.join(&f.name)).is_ok_and(|b| store::sha(&b) == f.sha)) { return Have::Same; }
-    let Some(r) = receipt(root, &e.id).filter(|r| r.intact(root)) else { return Have::Edited };
+    if e.files.iter().all(|f| store::fits(&d.join(&f.name), &f.sha)) { return Have::Same; }
+    let slip = receipt(root, &e.id);
+    // 有收据却对不上：装好以后主人改过。没有收据的多半是有收据以前装的旧版，说不准
+    let known = slip.is_some();
+    let Some(r) = slip.filter(|r| r.intact(root)) else { e.touched = known; return Have::Edited };
     if let Some(p) = &mut e.pick { p.more = e.perms.iter().filter(|x| !r.permissions.contains(x)).chain(p.caps.iter().filter(|x| *x != "js" && !r.capabilities.contains(x))).cloned().collect(); }
     let v = crate::update::ver;
     // 目录退回到旧版本时不跟着降级；被撤销的由调用者放行
@@ -332,6 +336,10 @@ mod tests {
         assert_eq!((e.id.as_str(), e.name.as_str(), e.kind.as_str(), e.version.as_str(), e.too_new(), e.run), ("js-clock", "Focus clock", "效率", "1.0.0", false, false));
         assert_eq!((e.files.len(), e.icon.is_some(), e.pick.as_ref().unwrap().repo()), (2, true, "perfree/deskglaze-plugins"));
         assert_eq!(doc(|_| {}).list("fr")[0].name, "番茄时钟");
+        // 精选和安装次数是后加的，没有也照常
+        assert_eq!((e.best, e.installs), (None, 0));
+        let e = doc(|v| { v["featured"] = json!(["x", "js-clock"]); v["installs"] = json!({ "js-clock": 42 }); }).list("zh").remove(0);
+        assert_eq!((e.best, e.installs), (Some(1), 42));
     }
     #[test]
     fn choosing() {
@@ -343,6 +351,9 @@ mod tests {
         assert_eq!(picked(&with(&|r| r["minApp"] = json!("99.0.0"))), Some((false, false)));
         assert_eq!(picked(&with(&|r| r["permissions"] = json!(["root"]))), Some((false, false)));
         assert_eq!(picked(&with(&|r| r["capabilities"] = json!(["fly"]))), Some((false, false)));
+        // 单个文件不限大小，只看总共多少
+        let sized = |n: usize| picked(&with(&|r| r["files"][0]["size"] = json!(n)));
+        assert_eq!((sized(15 << 20), sized(TOTAL + 1), sized(usize::MAX)), (Some((true, false)), Some((false, false)), Some((false, false))));
         // 写法不对的版本
         for (k, x) in [("files", json!([])), ("package", json!({ "name": "../x.zip", "size": 1, "sha256": "b".repeat(64) }))] { assert_eq!(picked(&with(&|r| r[k] = x.clone())), Some((false, false)), "{k}"); }
         for n in ["..\\x.js", "a/b.js", "", "PLUGIN.INI"] { assert_eq!(picked(&with(&|r| r["files"][0]["name"] = json!(n))), Some((false, false)), "{n}"); }
@@ -488,7 +499,7 @@ mod tests {
     fn package_matches_the_list() {
         let f = vec![file("main.js", "1"), file("plugin.ini", "name=a")];
         let e = entry("1.0.0", &f);
-        let zip = |v: &Files| crate::update::tests::stored(&v.iter().map(|(n, b)| (n.as_str(), &b[..])).collect::<Vec<_>>());
+        let zip = |v: &Files| crate::update::stored(&v.iter().map(|(n, b)| (n.as_str(), &b[..])).collect::<Vec<_>>());
         assert_eq!(open(&zip(&f), &e.files).map(|v| v.len()), Some(2));
         for v in [vec![f[0].clone()], vec![f[0].clone(), f[1].clone(), file("x.js", "")], vec![f[0].clone(), f[0].clone()], vec![f[0].clone(), file("plugin.ini", "name=b")], vec![f[0].clone(), file("a/plugin.ini", "name=a")]] { assert!(open(&zip(&v), &e.files).is_none()); }
     }

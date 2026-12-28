@@ -37,8 +37,12 @@ pub const NOTE_GET: u32 = u32::MAX;
 pub const NOTE_SEE: u32 = u32::MAX - 1;
 /// 管理员助手是旧版本。MAX - 2 是插件的提醒（notify::PLUG）
 pub const NOTE_HELP: u32 = u32::MAX - 3;
+/// 装着的插件有更新
+pub const NOTE_PLUGS: u32 = u32::MAX - 4;
+/// 多久在后台看一次插件目录（秒）
+const PLUGS_EVERY: u64 = 6 * 3600;
 /// 是不是我们自己的横幅
-pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP) }
+pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP | NOTE_PLUGS) }
 /// 助手的提醒：每天最多一次，同一个助手版本一共提醒几天
 const HELP_DAYS: u32 = 3;
 /// 这个版本自带的其他文件。磁盘上的与它一字不差（主人没改过）才会随更新替换
@@ -46,7 +50,7 @@ const KNOWN: [(&str, &[u8]); 2] = [("LICENSE", include_bytes!("../LICENSE")), ("
 
 type Ver = (u32, u32, u32);
 #[derive(Clone, Debug, PartialEq)]
-pub struct Rel { ver: Ver, tag: String, /** (大小, SHA-256)；没有可信的校验值时为空，不能自动安装 */ file: Option<(usize, String)>, news: Vec<String> }
+pub struct Rel { ver: Ver, tag: String, /** (大小, SHA-256)；没有可信的校验值时为空，不能自动安装 */ file: Option<(usize, String)>, news: Vec<crate::news::Line> }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage { Idle, Check, Load, Ready, Swap }
 pub struct Up { rel: Option<Rel>, stage: Stage, err: String, /** 结果来自加速站，不一定准 */ far: bool, /** 现在这个版本有问题，已被撤下 */ bad: bool, /** 等着弹的横幅 (标题, 内容) */ say: Option<(String, String)> }
@@ -86,16 +90,14 @@ fn parse(s: &str, sure: bool) -> Option<Rel> {
         (1.0..=MAX_ZIP as f64).contains(&size).then_some((size as usize, sha))
     };
     let file = if sure { find() } else { None };
-    // 说明里的前几行，只在可信时显示
-    let news = if sure { text(&j, "body").unwrap_or_default() } else { String::new() };
-    let news = news.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '*').replace("**", "").replace('`', "")).filter(|l| !l.is_empty());
-    let news = news.take(5).map(|l| if l.chars().count() > 42 { l.chars().take(41).chain(['…']).collect() } else { l }).collect();
+    // 说明只在可信时显示
+    let news = if sure { crate::news::parse(&text(&j, "body").unwrap_or_default()) } else { vec![] };
     Some(Rel { ver, tag, file, news })
 }
 
 /// 签名清单的内层数据
 #[derive(Clone, Debug, serde::Deserialize)]
-pub struct AppDoc { version: String, tag: String, notes: Vec<String>, assets: Assets, revoked: Vec<String> }
+pub struct AppDoc { version: String, tag: String, notes: Vec<String>, /** 完整的发布说明；0.2.4 及以前的清单里没有 */ #[serde(default)] body: String, assets: Assets, revoked: Vec<String> }
 #[derive(Clone, Debug, serde::Deserialize)]
 struct Assets { x64: Asset, arm64: Asset }
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -112,7 +114,9 @@ impl AppDoc {
     /// 只有验过签的才走到这里。指着的版本被撤下时没有可装的
     fn rel(&self) -> Option<Rel> {
         let (ver, a) = (ver(&self.version)?, if ARCH.0 == "arm64" { &self.assets.arm64 } else { &self.assets.x64 });
-        (!self.bad(ver)).then(|| Rel { ver, tag: self.tag.clone(), file: Some((a.size, a.sha256.clone())), news: self.notes.iter().take(5).map(|n| n.chars().filter(|c| !c.is_control()).take(42).collect()).collect() })
+        // 没有完整说明时，用清单里那几行
+        let news = || if self.body.is_empty() { crate::news::parse(&self.notes.iter().map(|n| format!("- {n}\n")).collect::<String>()) } else { crate::news::parse(&self.body) };
+        (!self.bad(ver)).then(|| Rel { ver, tag: self.tag.clone(), file: Some((a.size, a.sha256.clone())), news: news() })
     }
 }
 
@@ -167,6 +171,19 @@ fn last() -> u64 { recall("last").and_then(|v| v.parse().ok()).unwrap_or(0) }
 fn mark(tag: &str, t: &SYSTEMTIME) -> String { format!("{tag} {:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) }
 fn today(tag: &str) -> String { mark(tag, &unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }) }
 
+/// 通知中心里这几条现在说的是哪个版本：(编号, 版本)。主人清掉时按它记
+static ABOUT: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+/// 记录用的名字；主程序的两种编号说的是同一件事
+fn hid(id: u32) -> &'static str { match id { NOTE_PLUGS => "hid_plugs", NOTE_HELP => "hid_helper", _ => "hid_app" } }
+/// 主人把它们从通知中心清掉了：同样的更新不再放回去
+pub fn dismissed(ids: &[u32]) { let v = ABOUT.lock().unwrap().clone(); for (id, what) in v.iter().filter(|a| ids.contains(&a.0)) { keep(hid(*id), what); } }
+fn plugs_title(v: &[(String, String)]) -> String { t!("update.plugs", v.len()) }
+fn plugs_body(v: &[(String, String)]) -> String { t!("update.plugs.go", v.iter().map(|n| n.1.as_str()).take(3).collect::<Vec<_>>().join(" · ")) }
+/// 有没有没提醒过的插件更新。old 是提醒过的，空格隔开；有新的才返回要记下的
+fn fresh<'a>(old: Option<&str>, now: impl Iterator<Item = &'a str>) -> Option<String> {
+    let (old, now): (Vec<&str>, Vec<&str>) = (old.unwrap_or("").split(' ').collect(), now.collect());
+    now.iter().any(|n| !old.contains(n)).then(|| now.join(" "))
+}
 /// 要不要提醒更新助手。old 是上次的记录「助手版本 已提醒天数 日期」，要提醒时返回新的记录
 fn nudge(old: Option<&str>, ver: &str, day: &str) -> Option<String> {
     let v: Vec<&str> = old.unwrap_or("").split(' ').collect();
@@ -452,21 +469,23 @@ fn unpack(z: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 fn entries(z: &[u8]) -> Option<Vec<(String, Vec<u8>)>> { Some(members(z, MAX_EXE)?.into_iter().filter_map(|(n, b)| Some((n.strip_prefix("DeskGlaze/").filter(|n| !n.contains('/'))?.to_string(), b))).collect()) }
 /// 所有文件 (用 / 隔开的路径, 内容)；max 是解压后的总大小上限
-pub(crate) fn members(z: &[u8], max: usize) -> Option<Vec<(String, Vec<u8>)>> {
+pub(crate) fn members(z: &[u8], max: usize) -> Option<Vec<(String, Vec<u8>)>> { members_in(z, max, 64, |b| std::str::from_utf8(b).ok().map(String::from)) }
+/// count 是最多几项，text 把文件名变成文字
+pub(crate) fn members_in(z: &[u8], max: usize, count: usize, text: impl Fn(&[u8]) -> Option<String>) -> Option<Vec<(String, Vec<u8>)>> {
     let u16 = |i: usize| z.get(i..i.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32 = |i: usize| Some(u16(i)? | u16(i.checked_add(2)?)? << 16);
     // 末尾的目录记录，后面最多跟 64 KB 注释
     let end = (z.len().saturating_sub(22 + 65535)..=z.len().checked_sub(22)?).rev().find(|i| z[*i..].starts_with(b"PK\x05\x06"))?;
     let (n, mut at, mut left, mut v) = (u16(end + 10)?, u32(end + 16)?, max, vec![]);
-    if n > 64 { return None; }
+    if n > count { return None; }
     for _ in 0..n {
         if !z.get(at..)?.starts_with(b"PK\x01\x02") { return None; }
         let (flag, how, crc, len, size, nl, head) = (u16(at + 8)?, u16(at + 10)?, u32(at + 16)?, u32(at + 20)?, u32(at + 24)?, u16(at + 28)?, u32(at + 42)?);
-        let name = std::str::from_utf8(z.get(at + 46..at + 46 + nl)?).ok()?;
+        let name = text(z.get(at + 46..at + 46 + nl)?)?;
         at += 46 + nl + u16(at + 30)? + u16(at + 32)?;
         // 文件夹条目以斜杠结尾
         let dir = name.ends_with(['/', '\\']);
-        let path = safe(name.strip_suffix(['/', '\\']).unwrap_or(name))?;
+        let path = safe(name.strip_suffix(['/', '\\']).unwrap_or(&name))?;
         if dir { continue; }
         // 加密的不要；解压后的总大小有上限
         if flag & 1 != 0 || !z.get(head..)?.starts_with(b"PK\x03\x04") { return None; }
@@ -479,7 +498,31 @@ pub(crate) fn members(z: &[u8], max: usize) -> Option<Vec<(String, Vec<u8>)>> {
     }
     Some(v)
 }
-fn crc32(b: &[u8]) -> u32 { !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
+/// 拼一个压缩包：(名字, 压缩方式, 原始长度, 校验, 数据)
+fn zip(v: &[(&str, u16, u32, u32, &[u8])]) -> Vec<u8> {
+    let (mut z, mut dir) = (vec![], vec![]);
+    for (n, how, size, crc, d) in v {
+        let mut h = vec![20, 0, 0, 8];
+        h.extend(how.to_le_bytes());
+        h.extend([0; 4]);
+        for x in [*crc, d.len() as u32, *size] { h.extend(x.to_le_bytes()); }
+        h.extend((n.len() as u32).to_le_bytes());
+        dir.extend(b"PK\x01\x02\x14\x00".iter().chain(&h));
+        dir.extend([0; 10]);
+        dir.extend((z.len() as u32).to_le_bytes());
+        dir.extend(n.bytes());
+        z.extend(b"PK\x03\x04".iter().chain(&h).copied().chain(n.bytes()).chain(d.iter().copied()));
+    }
+    let (at, n) = (z.len() as u32, v.len() as u16);
+    z.extend(&dir);
+    z.extend(b"PK\x05\x06\0\0\0\0");
+    for x in [n, n] { z.extend(x.to_le_bytes()); }
+    z.extend((dir.len() as u32).to_le_bytes().into_iter().chain(at.to_le_bytes()).chain([0, 0]));
+    z
+}
+/// 不压缩的压缩包
+pub(crate) fn stored(v: &[(&str, &[u8])]) -> Vec<u8> { zip(&v.iter().map(|(n, b)| (*n, 0, b.len() as u32, crc32(b), *b)).collect::<Vec<_>>()) }
+pub(crate) fn crc32(b: &[u8]) -> u32 { !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
 
 struct Bits<'a> { s: &'a [u8], i: usize, b: u32, n: u32 }
 impl Bits<'_> {
@@ -573,9 +616,11 @@ fn inflate(s: &[u8], size: usize) -> Option<Vec<u8>> {
 
 impl Up {
     /// 设置页里显示的 (状态, 按钮, 更新内容)；按钮为 (文字, 是否突出, 动作)
-    pub fn view(&self) -> (Vec<String>, Vec<(String, bool, Act)>, &[String]) {
+    pub fn view(&self) -> (Vec<String>, Vec<(String, bool, Act)>, Option<(&str, &[crate::news::Line])>) {
         let b = |t: &str, hot: bool, a: Act| (t.to_string(), hot, a);
         let web = |t: &str, hot: bool| b(t, hot, Act::Launch(page(self.rel.as_ref().map(|r| r.tag.as_str())), String::new()));
+        // 内容就显示在下面，按钮只用来打开网页
+        let more = || web(t!("update.page"), false);
         let src = b(t!("update.source"), false, Act::PlugPage(store::PAGE.into()));
         let me = t!("update.mine", show(mine()));
         let mut s = vec![];
@@ -588,15 +633,15 @@ impl Up {
                         s.push(if dist::on(Role::App) { t!("update.unsigned") } else { t!("update.nosha") }.into());
                         vec![web(t!("update.page"), true), b(t!("update.again"), false, Act::Update(0))]
                     }
-                    (_, Stage::Load) => vec![b(t!("update.loading"), false, Act::None), web(t!("update.news"), false)],
+                    (_, Stage::Load) => vec![b(t!("update.loading"), false, Act::None), more()],
                     (_, Stage::Ready) => {
                         s.push(t!("update.checked").into());
-                        let mut v = vec![b(t!("update.install"), true, Act::Update(2)), web(t!("update.news"), false)];
+                        let mut v = vec![b(t!("update.install"), true, Act::Update(2)), more()];
                         if !self.err.is_empty() { v.push(b(t!("update.reveal"), false, Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", zip_file().display())))); }
                         v
                     }
                     (_, Stage::Swap) => vec![b(t!("update.installing"), false, Act::None)],
-                    (Some(f), _) => vec![b(&t!("update.get", f.0.div_ceil(1024)), true, Act::Update(1)), web(t!("update.news"), false), src],
+                    (Some(f), _) => vec![b(&t!("update.get", f.0.div_ceil(1024)), true, Act::Update(1)), more(), src],
                 }
             }
             _ => {
@@ -611,7 +656,7 @@ impl Up {
         // 打不开 GitHub 时，国内也能手动下载
         let mut v: Vec<_> = v;
         if dist::on(Role::App) && !self.err.is_empty() { v.push(b(t!("update.page.cn"), false, Act::Launch(dist::page(Role::App), String::new()))); }
-        (s, v, self.rel.as_ref().map(|r| &r.news[..]).unwrap_or_default())
+        (s, v, self.rel.as_ref().filter(|r| !r.news.is_empty()).map(|r| (r.tag.as_str(), &r.news[..])))
     }
 }
 
@@ -626,6 +671,8 @@ impl App {
             u.err = t!("update.back", show(mine()));
             u.say = Some((u.err.clone(), t!("update.view").into()));
         } else if self.cfg.update { self.update_do(0, false); }
+        // 插件目录取回来后 NOTE_STORE 会再走一次 update_note
+        if self.cfg.update && dist::on(Role::Store) { self.store_list(false, PLUGS_EVERY); }
         self.update_note();
     }
     /// 0 检查 1 下载 2 安装；asked 是主人自己点的
@@ -639,6 +686,7 @@ impl App {
     /// 后台有了结果：重画设置页，需要时弹横幅。勿扰、全屏时先不弹，下个小时再看；设置页里始终能看到
     pub fn update_note(&mut self) {
         self.draw_prefs();
+        self.update_hold();
         let open = self.prefs.as_ref().is_some_and(|p| !p.min);
         let found = {
             let mut u = UP.lock().unwrap();
@@ -654,15 +702,48 @@ impl App {
                 })
             }
         };
-        let Some(n) = found.or_else(|| self.helper_note()) else { return };
+        let Some(n) = found.or_else(|| self.helper_note()).or_else(|| self.plugs_note()) else { return };
         crate::notify::FRESH.lock().unwrap().push(crate::notify::Note { id: n.0, app: "DeskGlaze".into(), aumid: String::new(), title: n.1, body: n.2, time: 0 });
         self.next_toast();
+    }
+    /// 还没装的更新一直留在通知中心，装好了自动消失；横幅错过了也找得到
+    fn update_hold(&self) {
+        let mut v: Vec<(u32, String, String, String)> = vec![];
+        if let Some(r) = UP.lock().unwrap().rel.as_ref().filter(|_| self.cfg.update) {
+            let get = r.file.is_some();
+            v.push((if get { NOTE_GET } else { NOTE_SEE }, r.tag.clone(), t!("update.found", show(r.ver)), if get { t!("update.found.go") } else { t!("update.view") }.into()));
+        }
+        if self.cfg.admin && crate::admin::stale() { v.push((NOTE_HELP, crate::admin::ver(), t!("update.helper").into(), t!("update.helper.go").into())); }
+        v.retain(|n| recall(hid(n.0)).as_deref() != Some(n.1.as_str()));
+        let new = if self.cfg.update { self.plugs_new() } else { Some(vec![]) };
+        match new {
+            // 清掉以后又有别的插件更新了，才再放回来
+            Some(new) => if fresh(recall(hid(NOTE_PLUGS)).as_deref(), new.iter().map(|n| n.0.as_str())).is_some() { v.push((NOTE_PLUGS, new.iter().map(|n| n.0.as_str()).collect::<Vec<_>>().join(" "), plugs_title(&new), plugs_body(&new))); },
+            // 清单正在取，先不动它
+            None => if let Some(n) = crate::notify::LIST.lock().unwrap().iter().find(|n| n.id == NOTE_PLUGS) { let what = ABOUT.lock().unwrap().iter().find(|a| a.0 == NOTE_PLUGS).map(|a| a.1.clone()).unwrap_or_default(); v.push((NOTE_PLUGS, what, n.title.clone(), n.body.clone())); },
+        }
+        *ABOUT.lock().unwrap() = v.iter().map(|n| (n.0, n.1.clone())).collect();
+        crate::notify::hold(v.into_iter().map(|(id, _, title, body)| crate::notify::Note { id, app: "DeskGlaze".into(), aumid: String::new(), title, body, time: 0 }).collect());
+    }
+    /// 启用着的插件里有更新的：(插件和版本, 名称)。清单正在取、过期了时说不准，返回 None
+    fn plugs_new(&self) -> Option<Vec<(String, String)>> {
+        let s = store::SHOP.lock().unwrap();
+        if s.loading || s.look { return None; }
+        Some(s.list.iter().filter(|e| self.plugins.list.iter().any(|p| p.on && p.id == e.id && e.newer(&p.version)))
+            .filter_map(|e| Some((format!("{}:{}", e.id, e.pick.as_ref()?.pack.sha.get(..12)?), e.name.clone()))).collect())
     }
     /// 主程序更新后管理员助手还是旧的，替换它要过一次 UAC，不能悄悄做，只能提醒
     fn helper_note(&self) -> Option<(u32, String, String)> {
         if !self.cfg.admin || !crate::admin::stale() { return None; }
         keep("helper", &nudge(recall("helper").as_deref(), &crate::admin::ver(), today("").trim())?);
         Some((NOTE_HELP, t!("update.helper").into(), t!("update.helper.go").into()))
+    }
+    /// 启用着的插件有更新：同一个更新只提醒一次。主人改过的不算
+    fn plugs_note(&self) -> Option<(u32, String, String)> {
+        if !self.cfg.update { return None; }
+        let new = self.plugs_new()?;
+        keep("plugs", &fresh(recall("plugs").as_deref(), new.iter().map(|n| n.0.as_str()))?);
+        Some((NOTE_PLUGS, plugs_title(&new), plugs_body(&new)))
     }
     /// 点了自己的横幅：打开设置里的「更新」，需要时开始下载；助手的直接去更新
     pub fn update_open(&mut self, id: u32) {
@@ -672,6 +753,7 @@ impl App {
             return;
         }
         self.open_prefs();
+        if id == NOTE_PLUGS { return self.in_prefs(|a| { a.setting(Act::Tab(crate::settings::PLUG)); a.setting(Act::PlugKind(store::UP.into())); }); }
         self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }
@@ -680,7 +762,7 @@ impl App {
     pub fn update_state(&mut self, fake: Option<bool>) -> (bool, String) {
         if let Some(f) = fake {
             let mut u = UP.lock().unwrap();
-            u.rel = Some(Rel { ver: (9, 0, 0), tag: "v9.0.0".into(), file: f.then(|| (852768, "0".repeat(64))), news: vec!["灵动岛：显示更多内容".into()] });
+            u.rel = Some(Rel { ver: (9, 0, 0), tag: "v9.0.0".into(), file: f.then(|| (852768, "0".repeat(64))), news: crate::news::parse(&std::env::var("DESKGLAZE_NEWS").ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or("- 灵动岛：显示更多内容".into())) });
         }
         let u = UP.lock().unwrap();
         (matches!(u.stage, Stage::Check | Stage::Load | Stage::Swap), format!("更新: {:?} {:?} 来自加速站={} 错误={:?} 横幅={:?}", u.stage, u.rel, u.far, u.err, self.toast.as_ref().map(|p| format!("{:?}", p.kind))))
@@ -701,6 +783,14 @@ pub mod tests {
         assert!(ver("0.10.0") > ver("0.9.9") && ver("1.0.0") > ver("0.99.99") && ver("0.1.0") == Some((0, 1, 0)));
         for s in ["", "1", "1.2", "1.2.3.4", "1.2.x", "1.2.-3", "1.2.3-beta", "+1.2.3", "1..3", "1.2.9999999"] { assert_eq!(ver(s), None, "{s}"); }
         assert!(mine() < (1000, 0, 0), "Cargo.toml 的版本号要能解析");
+    }
+    #[test]
+    fn plugin_updates_once() {
+        let f = |old, v: &[&str]| fresh(old, v.iter().copied());
+        assert_eq!((f(None, &[]), f(None, &["a:1"]), f(Some("a:1"), &["a:1"])), (None, Some("a:1".into()), None));
+        // 更新了其中一个，剩下的不再提醒；又有新版本才提醒
+        assert_eq!((f(Some("a:1 b:1"), &["b:1"]), f(Some("a:1 b:1"), &["a:2", "b:1"])), (None, Some("a:2 b:1".into())));
+        assert!(own_note(NOTE_PLUGS));
     }
     #[test]
     fn helper_nudge() {
@@ -728,7 +818,7 @@ pub mod tests {
     fn release() {
         let r = parse(&real("v0.2.0"), true).unwrap();
         assert_eq!((r.ver, r.tag.as_str(), r.file), ((0, 2, 0), "v0.2.0", Some((852768, SHA.to_string()))));
-        assert_eq!(r.news, ["灵动岛：更快", "\"digest\":\"sha256:x\""]);
+        assert_eq!(r.news.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["标题", "灵动岛：更快", "\"digest\":\"sha256:x\""]);
         // 不是直连取得的：只知道版本号
         let r = parse(&real("v0.2.0"), false).unwrap();
         assert!(r.file.is_none() && r.news.is_empty());
@@ -746,6 +836,8 @@ pub mod tests {
         let r = d.rel().unwrap();
         let want = if ARCH.0 == "x64" { &d.assets.x64 } else { &d.assets.arm64 };
         assert!(d.check() && r.tag == "v0.2.3" && r.file == Some((want.size, want.sha256.clone())) && r.news.len() == 2);
+        let r = doc(&|v| v["body"] = "## 新功能\n- 甲\n- 乙\n- 丙".into()).rel().unwrap();
+        assert_eq!((r.news.len(), r.news[0].1.as_str()), (4, "新功能"), "有完整说明时用它");
         // 撤下的不装；架构、标签、大小写错的整份不要
         assert!(doc(&|v| v["revoked"] = serde_json::json!(["0.2.3"])).rel().is_none());
         assert!(doc(&|v| v["revoked"] = serde_json::json!(["0.2.2"])).bad((0, 2, 2)));
@@ -788,30 +880,6 @@ pub mod tests {
         assert!(origin(e).is_none() && origin(&side(e, "new")).is_none());
     }
 
-    /// 拼一个压缩包：(名字, 压缩方式, 原始长度, 校验, 数据)
-    fn zip(v: &[(&str, u16, u32, u32, &[u8])]) -> Vec<u8> {
-        let (mut z, mut dir) = (vec![], vec![]);
-        for (n, how, size, crc, d) in v {
-            let mut h = vec![20, 0, 0, 8];
-            h.extend(how.to_le_bytes());
-            h.extend([0; 4]);
-            for x in [*crc, d.len() as u32, *size] { h.extend(x.to_le_bytes()); }
-            h.extend((n.len() as u32).to_le_bytes());
-            dir.extend(b"PK\x01\x02\x14\x00".iter().chain(&h));
-            dir.extend([0; 10]);
-            dir.extend((z.len() as u32).to_le_bytes());
-            dir.extend(n.bytes());
-            z.extend(b"PK\x03\x04".iter().chain(&h).copied().chain(n.bytes()).chain(d.iter().copied()));
-        }
-        let (at, n) = (z.len() as u32, v.len() as u16);
-        z.extend(&dir);
-        z.extend(b"PK\x05\x06\0\0\0\0");
-        for x in [n, n] { z.extend(x.to_le_bytes()); }
-        z.extend((dir.len() as u32).to_le_bytes().into_iter().chain(at.to_le_bytes()).chain([0, 0]));
-        z
-    }
-    /// 不压缩的压缩包
-    pub fn stored(v: &[(&str, &[u8])]) -> Vec<u8> { zip(&v.iter().map(|(n, b)| (*n, 0, b.len() as u32, crc32(b), *b)).collect::<Vec<_>>()) }
     fn pe() -> Vec<u8> { let mut b = b"MZ".to_vec(); b.resize(60, 0); b.extend(64u32.to_le_bytes()); b.extend(b"PE\0\0"); b.extend(ARCH.1); b.extend(b"rest"); b }
     #[test]
     fn package() {
