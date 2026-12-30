@@ -19,6 +19,12 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 
+/// 窗口事件和每秒补帧共用同一冷却时间。用户主动打开预览时不等待。
+fn shot_due(last: Option<&Instant>, now: Instant, cached: bool, requested: bool) -> bool {
+    let delay = if cached { 45 } else { 30 };
+    requested || last.is_none_or(|t| now.duration_since(*t).as_secs() >= delay)
+}
+
 pub const T_REFRESH: usize = 1;
 pub const T_CLOCK: usize = 2;
 pub const T_IME: usize = 3;
@@ -1798,7 +1804,7 @@ impl App {
     }
 
     /// 窗口还看得见时留下预览帧（交给后台线程抓，帧存在 tasks 里）。
-    /// 还没有缓存帧的可见窗口会优先全部排入队列，已有缓存的仍按每次最多两扇、3 秒冷却刷新以控 CPU。
+    /// 后台优先补齐缺帧窗口，其余每轮最多刷新一扇。悬停时只处理指定应用。
     pub fn remember_shots(&mut self, key: Option<&str>) {
         if !self.cfg.previews {
             self.shots.clear();
@@ -1809,41 +1815,33 @@ impl App {
         self.shots.retain(|h, _| self.wins.iter().any(|w| w.hwnd == *h));
         tasks::keep_shots(|h| self.wins.iter().any(|w| w.hwnd == h));
         let now = Instant::now();
-        let cand: Vec<isize> = self.wins.iter().filter(|w| {
+        let cand: Vec<_> = self.wins.iter().filter_map(|w| {
+            if key.is_some_and(|k| w.key != k) { return None; }
+            let cached = tasks::has_shot(w.hwnd);
+            // 在访问跨窗口属性之前排除冷却中的窗口。
+            if !shot_due(self.shots.get(&w.hwnd), now, cached, key.is_some()) { return None; }
             let hw = tasks::hw(w.hwnd);
             // 非最小化的窗口由 DWM 实时预览；已接管收起动画的窗口只需先补一张兜底帧。
             // 其余窗口（含捕获降级时）仍由助手按原规则刷新。
-            key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(hw) }.as_bool() && !fx::is_faded(hw) && !tasks::self_drawn(hw)
-                && !(fx::captures_preview(hw) && tasks::has_shot(w.hwnd))
-        }).map(|w| w.hwnd).collect();
+            if unsafe { IsIconic(hw) }.as_bool() || fx::is_faded(hw) || tasks::self_drawn(hw)
+                || (cached && fx::captures_preview(hw)) { return None; }
+            Some((w.hwnd, cached))
+        }).collect();
         if cand.is_empty() { return; }
-        if key.is_some() {
-            for h in cand { self.shots.insert(h, now); tasks::shoot(h); }
-            return;
-        }
-        // 优先补齐尚无预览帧的可见窗口；对截屏失败/防截屏窗口做 30 秒退避，避免每 3 秒反复重试空转 CPU
-        let mut missing = false;
-        for &h in &cand {
-            if !tasks::has_shot(h) && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_secs() >= 30) {
+        let mut queued = false;
+        for &(h, cached) in &cand {
+            if key.is_some() || !cached {
                 self.shots.insert(h, now);
                 tasks::shoot(h);
-                missing = true;
+                queued = true;
             }
         }
-        if missing { return; }
-        // 非最小化窗口悬停时直接走 DWM GPU 实时缩略图，后台静态快照仅作最小化兜底：45 秒轮询 1 扇，极大降低 CPU
-        let n = cand.len();
-        self.shot_i %= n;
-        let mut taken = 0;
-        for i in 0..n {
-            if taken == 1 { break; }
-            let h = cand[(self.shot_i + i) % n];
-            if self.shots.get(&h).is_some_and(|t| now.duration_since(*t).as_secs() < 45) { continue; }
-            self.shots.insert(h, now);
-            tasks::shoot(h);
-            taken += 1;
-        }
-        self.shot_i = (self.shot_i + taken.max(1)) % n;
+        if queued { return; }
+        let i = self.shot_i % cand.len();
+        let h = cand[i].0;
+        self.shot_i = (i + 1) % cand.len();
+        self.shots.insert(h, now);
+        tasks::shoot(h);
     }
 
     fn corner_arm(&self) {
@@ -2531,13 +2529,13 @@ impl App {
                 if !self.all_full() && self.fg != 0 {
                     self.ime_poll(self.st.tip_at.is_none_or(|t| t.0 != self.fg));
                 }
-                // 补抓尚无预览帧的可见窗口（例如刚恢复或启动时还在渲染的窗口），每秒最多 1 扇且 4 秒冷却
+                // 补抓缺帧的可见窗口，每秒最多一扇，不绕过后台重试冷却。
                 if self.cfg.previews && !self.game.active && !self.all_full() {
                     let now = Instant::now();
                     if let Some(h) = self.wins.iter().map(|w| w.hwnd).find(|&h| {
                         let hw = tasks::hw(h);
                         !tasks::has_shot(h)
-                            && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_millis() >= 4000)
+                            && shot_due(self.shots.get(&h), now, false, false)
                             && !unsafe { IsIconic(hw) }.as_bool()
                             && !fx::is_faded(hw)
                             && !tasks::self_drawn(hw)
@@ -3363,6 +3361,21 @@ mod tests {
     use crate::gfx::Coverage;
     use std::collections::HashMap;
     use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn preview_cooldown_is_shared_but_does_not_delay_hover() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let due = |secs, cached, requested| super::shot_due(Some(&start), start + Duration::from_secs(secs), cached, requested);
+        assert!(super::shot_due(None, start, false, false));
+        assert!(!due(4, false, false));
+        assert!(!due(29, false, false));
+        assert!(due(30, false, false));
+        assert!(!due(44, true, false));
+        assert!(due(45, true, false));
+        assert!(due(0, true, true));
+        assert!(due(0, false, true));
+    }
 
     #[test]
     fn app_icon_frames_bound_long_scroll_and_keep_dragged_items() {
