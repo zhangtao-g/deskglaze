@@ -116,6 +116,43 @@ fn hide_windows(main: HWND) {
     watch(main);
 }
 
+/// 没被我们隐藏、停在底边的系统任务栏：(显示器, 占了多少物理像素)
+static UNDER: std::sync::Mutex<Vec<(isize, i32)>> = std::sync::Mutex::new(Vec::new());
+pub fn under(mon: isize) -> i32 { UNDER.lock().unwrap().iter().find(|x| x.0 == mon).map_or(0, |x| x.1) }
+/// 任务栏在屏幕底边占多高；停在别的边、缩到屏幕外的都不算
+#[cfg_attr(feature = "shot", allow(dead_code))]
+fn low_strip(s: RECT, r: RECT) -> i32 {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= h || r.top <= (s.top + s.bottom) / 2 || r.bottom < s.bottom - 2 { return 0; }
+    let n = s.bottom - r.top;
+    if n > 8 { n } else { 0 }
+}
+/// 重新量一遍，返回有没有变
+pub fn look_under() -> bool {
+    #[cfg(feature = "shot")]
+    let v: Vec<(isize, i32)> = std::env::var("DESKGLAZE_UNDER").ok().and_then(|n| n.parse().ok()).map(|n| crate::view::displays().iter().map(|i| (i.mon, n)).collect()).unwrap_or_default();
+    #[cfg(not(feature = "shot"))]
+    let v: Vec<(isize, i32)> = if HIDDEN.get() { vec![] } else {
+        use windows::Win32::Graphics::Gdi::*;
+        let v: Vec<_> = bars().into_iter().filter(|h| unsafe { IsWindowVisible(*h) }.as_bool()).filter_map(|h| unsafe {
+            let (mut r, m) = (RECT::default(), MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            (GetWindowRect(h, &mut r).is_ok() && GetMonitorInfoW(m, &mut i).as_bool()).then(|| (m.0 as isize, low_strip(i.rcMonitor, r))).filter(|x| x.1 > 0)
+        }).collect();
+        // 自动隐藏的任务栏弹出来时也很高，但它不占地方
+        if !v.is_empty() && explorer_tray().is_some_and(|h| abm(ABM_GETSTATE, h, 0) as isize & AUTOHIDE != 0) { vec![] } else { v }
+    };
+    let mut u = UNDER.lock().unwrap();
+    let new = *u != v;
+    *u = v;
+    new
+}
+
+/// h 是不是被我们藏起来的系统任务栏。要在托盘线程里用，所以看窗口上的标记，不看 HIDDEN
+pub fn tucked(h: HWND) -> bool {
+    !h.0.is_null() && bars().contains(&h) && unsafe { !GetPropW(h, VEIL).0.is_null() || !IsWindowVisible(h).as_bool() }
+}
+
 pub fn keep_hidden() {
     if !HIDDEN.get() { return; }
     if let Some(main) = explorer_tray() { hide_windows(main); }
@@ -242,20 +279,37 @@ fn watch(main: HWND) {
     }
 }
 
-/// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
-fn alive(pid: u32, class: PCWSTR) -> bool {
+fn window_of(pid: u32, class: PCWSTR) -> Option<HWND> {
     let mut after: Option<HWND> = None;
     for _ in 0..64 {
-        let Ok(h) = (unsafe { FindWindowExW(None, after, class, None) }) else { return true };
-        if h.0.is_null() { return true; }
-        if pid_of(h) == pid { return unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None) }.0 != 0; }
+        let h = unsafe { FindWindowExW(None, after, class, None) }.ok().filter(|h| !h.0.is_null())?;
+        if pid_of(h) == pid { return Some(h); }
         after = Some(h);
     }
-    true
+    None
+}
+/// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
+pub(crate) fn alive(pid: u32, class: PCWSTR) -> bool {
+    window_of(pid, class).is_none_or(|h| unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None) }.0 != 0)
+}
+/// 退出码是不是系统给的异常代码：崩溃了，不是自己退出，也不是被结束
+pub(crate) fn crashed(code: u32) -> bool { code >= 0xC000_0000 }
+
+/// 守护进程恢复的这一份，短时间内不再重启。
+const AGAIN: &str = "--recovered";
+const GRAPHICS_FALLBACK: &str = "--recovered-graphics";
+
+/// 只影响恢复出来的进程，不改用户保存的渲染、动画或玻璃设置。
+pub fn safe_graphics() -> bool {
+    static SAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAFE.get_or_init(|| std::env::args_os().nth(1).is_some_and(|s| s == GRAPHICS_FALLBACK))
 }
 
-/// 卡死后由守护进程重新启动的
-pub const AGAIN: &str = "--recovered";
+/// 仅登录启动允许因此尝试一次兼容绘制，恢复进程不继承 --logon。
+fn crash_restart(start: Option<&str>, code: u32) -> Option<&'static str> {
+    if !crashed(code) || matches!(start, Some(AGAIN | GRAPHICS_FALLBACK)) { return None; }
+    (start == Some(crate::autostart::ARG) && code == EXCEPTION_ACCESS_VIOLATION.0 as u32).then_some(GRAPHICS_FALLBACK)
+}
 /// 没有回应的次数够了没有。托盘线程卡死会拖住所有应用，三次（约半分钟）就动手；
 /// 界面线程多等一会儿：六次，约一分钟
 fn stuck(tray: u32, ui: u32) -> bool { tray >= 3 || ui >= 6 }
@@ -264,17 +318,26 @@ fn again(recovered: bool, up: std::time::Duration) -> bool { !recovered || up.as
 
 /// 守护进程：等主进程结束（无论正常、崩溃还是被强杀），随后恢复任务栏。
 /// 主进程连续多次没有回应就结束它，把桌面还给系统，再重新启动。
-pub fn watchdog(pid: u32, recovered: bool) {
+pub fn watchdog(pid: u32, start: Option<&str>) {
+    let recovered = matches!(start, Some(AGAIN | GRAPHICS_FALLBACK));
     let born = std::time::Instant::now();
     let mut revive = false;
+    let mut restart_arg = AGAIN;
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION, false, pid) {
             let (mut tray, mut ui) = (0, 0);
             // 按次数而不是时长判断，睡眠期间不会误计
             while WaitForSingleObject(h, 10_000) == WAIT_TIMEOUT {
                 tray = if alive(pid, w!("Shell_TrayWnd")) { 0 } else { tray + 1 };
+                let was = ui;
                 ui = if alive(pid, crate::CTL_CLASS) { 0 } else { ui + 1 };
-                if ui == 3 { crate::config::log("界面线程长时间没有回应"); }
+                if was >= 3 && ui == 0 { crate::config::log("界面线程恢复了回应"); }
+                // 趁它还卡着，记下停在哪里
+                if ui == 3 {
+                    crate::config::log("界面线程长时间没有回应");
+                    if let Some(w) = window_of(pid, crate::CTL_CLASS) { crate::hang::note(pid, w, "界面"); }
+                }
+                if tray == 2 { if let Some(w) = window_of(pid, w!("Shell_TrayWnd")) { crate::hang::note(pid, w, "托盘"); } }
                 if stuck(tray, ui) {
                     // 停在断点上的不算卡死
                     let mut debug = windows::core::BOOL(0);
@@ -287,33 +350,54 @@ pub fn watchdog(pid: u32, recovered: bool) {
                     break;
                 }
             }
+            let mut code = 0;
+            if GetExitCodeProcess(h, &mut code).is_ok() && crashed(code) {
+                crate::config::log(&format!("主进程崩溃，退出码 {code:08X}"));
+                if let Some(arg) = crash_restart(start, code) {
+                    restart_arg = arg;
+                    revive = true;
+                }
+            }
             let _ = CloseHandle(h);
         }
     }
     crate::fx::rescue();
     // 主进程没来得及还的系统横幅
     crate::notify::quit();
-    // Explorer 可能正在重启，多试几次
+    // 两种恢复彼此独立，保留系统任务栏的用户也可能隐藏了桌面图标。
+    let com = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) }.is_ok();
     for _ in 0..40 {
-        if !state_file().exists() { break; }
-        restore(false);
+        if state_file().exists() { restore(false); }
+        let icons = crate::desk::restore_visibility(Some(pid));
+        if icons && !state_file().exists() { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    if com { unsafe { windows::Win32::System::Com::CoUninitialize(); } }
     if revive {
-        let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg(AGAIN).spawn());
+        let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg(restart_arg).spawn());
         if let Err(e) = r { crate::config::log(&format!("重新启动失败: {e}")); }
     }
 }
 
 /// 守护进程的编号，更新后重启时要等它退出
 pub static GUARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn guard_alive() -> bool {
+    let pid = GUARD.load(std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let _ = CloseHandle(h);
+        alive
+    }
+}
 pub fn spawn_watchdog() -> bool {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.load(std::sync::atomic::Ordering::Relaxed) { return true; }
     use std::os::windows::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return false };
+    let start = std::env::args().nth(1).filter(|a| matches!(a.as_str(), crate::autostart::ARG | AGAIN | GRAPHICS_FALLBACK));
     let mk = |flags: u32| {
-        std::process::Command::new(&exe).arg("--watchdog").arg(std::process::id().to_string()).args(std::env::args().nth(1).filter(|a| a == AGAIN)).creation_flags(flags).spawn().map(|c| GUARD.store(c.id(), std::sync::atomic::Ordering::Relaxed)).is_ok()
+        std::process::Command::new(&exe).arg("--watchdog").arg(std::process::id().to_string()).args(start.as_ref()).creation_flags(flags).spawn().map(|c| GUARD.store(c.id(), std::sync::atomic::Ordering::Relaxed)).is_ok()
     };
     // 尽量脱离所在作业，避免与主进程一起被结束；不允许时退回普通启动
     let ok = mk(0x0100_0008) || mk(0x0000_0008);
@@ -370,6 +454,18 @@ mod tests {
             assert!(!bottom(screen, bar));
             assert!(!bottom(work, RECT { left: bar.left + 1, ..bar }));
         }
+    }
+    #[test]
+    fn dock_sits_on_the_system_taskbar() {
+        let s = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let bar = |l, t, r, b| low_strip(s, RECT { left: l, top: t, right: r, bottom: b });
+        assert_eq!((bar(0, 1392, 2560, 1440), bar(0, 1438, 2560, 1486)), (48, 0));
+        // 停在上、左、右边
+        assert_eq!((bar(0, 0, 2560, 48), bar(0, 0, 62, 1440), bar(2498, 0, 2560, 1440)), (0, 0, 0));
+        let c = crate::config::Opts { bar: false, under: 48.0, ..Default::default() };
+        assert_eq!((c.bar_bot(), c.bar_top()), (48.0, 0.0));
+        // 自己的栏放在底边时照旧按自己的算
+        assert_eq!(crate::config::Opts { bar: true, bar_pos: 1, bar_h: 40.0, bar_gap: 0.0, ..c }.bar_bot(), 40.0);
     }
     #[test]
     fn strip_on_every_edge() {
@@ -431,6 +527,16 @@ mod tests {
         assert!(restore_work(h, |_| Some(reserved), |_| panic!()));
         assert!(!marked());
         unsafe { DestroyWindow(h).unwrap(); }
+    }
+    #[test]
+    fn logon_access_violation_falls_back_once() {
+        let login = Some(crate::autostart::ARG);
+        let av = 0xC0000005;
+        let next = crash_restart(login, av);
+        assert_eq!(next, Some(GRAPHICS_FALLBACK));
+        assert_eq!(crash_restart(next, av), None);
+        assert_eq!(crash_restart(None, av), None);
+        for code in [0, 1, 0xC000001D] { assert_eq!(crash_restart(login, code), None); }
     }
     #[test]
     fn revives_once() {

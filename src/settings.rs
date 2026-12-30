@@ -9,12 +9,17 @@ use crate::popup::*;
 use crate::*;
 use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
 
+#[path = "onboarding.rs"]
+pub mod onboarding;
+
 /// 边栏宽度
 const SIDE: f32 = 196.0;
 /// 内容区左边缘
 const CX: f32 = M + SIDE;
 /// 标题行高度
 const TOP: f32 = 52.0;
+/// Windows 样式的窗口按钮：一个多宽、多高
+const BTN: (f32, f32) = (44.0, 32.0);
 /// 没调过大小时的窗口大小、最小的大小；内容一行最宽多少，再宽就居中留白
 const SIZE: (f32, f32) = (960.0, 720.0);
 const LEAST: (f32, f32) = (716.0, 420.0);
@@ -22,15 +27,35 @@ const WIDE: f32 = 820.0;
 /// 搜索框的输入焦点，与插件的键区分开
 pub const FIND: &str = "#find";
 use crate::lang::tr;
-const TABS: [(&str, u32, u32); 12] = [("tab.style", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("tab.bar", 0xE7F4, 0x5E5CE6), ("set.apps", 0xE71D, 0xFF9F0A), ("tab.panels", 0xE737, 0x00A5A8), ("tab.icons", 0xEB9F, 0xFF375F), ("tab.control", 0xE9E9, 0x64748B), ("tab.notes", 0xEA8F, 0xFF453A), ("set.hotkeys", 0xE765, 0xAC8E68), ("tab.system", 0xE713, 0x8E8E93), ("tab.plugins", 0xEA86, 0x30B94D), ("tab.about", 0xE946, 0x3A7BD5)];
+const TABS: [(&str, u32, u32); 13] = [
+    ("tab.style", 0xE790, 0xBF5AF2),
+    ("Dock", 0xE90E, 0x0A84FF),
+    ("tab.bar", 0xE7F4, 0x5E5CE6),
+    ("set.apps", 0xE71D, 0xFF9F0A),
+    ("tab.switcher", 0xE7C4, 0x0EA5E9),
+    ("tab.panels", 0xE737, 0x00A5A8),
+    ("tab.icons", 0xEB9F, 0xFF375F),
+    ("tab.control", 0xE9E9, 0x64748B),
+    ("tab.notes", 0xEA8F, 0xFF453A),
+    ("set.hotkeys", 0xE765, 0xAC8E68),
+    ("tab.system", 0xE713, 0x8E8E93),
+    ("tab.plugins", 0xEA86, 0x30B94D),
+    ("tab.about", 0xE946, 0x3A7BD5),
+];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
-pub const UPDATE: usize = 109;
-const BUG: usize = 309;
-pub const CONTROL: usize = 6;
-pub const TRAY: usize = 402;
 pub const APPS: usize = 3;
-pub const PLUG: usize = 10;
-pub const ABOUT: usize = 11;
+pub const SWITCHER: usize = 4;
+const PANELS: usize = 5;
+const ICONS: usize = 6;
+pub const CONTROL: usize = 7;
+const NOTES: usize = 8;
+const KEYS: usize = 9;
+const SYS: usize = 10;
+pub const UPDATE: usize = 100 + SYS;
+const BUG: usize = 300 + SYS;
+pub const TRAY: usize = 402;
+pub const PLUG: usize = 11;
+pub const ABOUT: usize = 12;
 const HOME: &str = "https://github.com/perfree/deskglaze";
 use crate::people::AUTHOR;
 /// 收款码，从 assets 里的原图裁出来的，只留二维码和一圈白边
@@ -130,7 +155,12 @@ pub fn card_icon(g: &Gfx, pics: &Pics, i: usize, q: R, op: f32) {
         (0, _) => crate::dock::apps_icon(g, q),
         (_, Some(Some(b))) => g.image(b, q, op),
         (_, None) if i == pics.len() + 1 => crate::dock::prefs_icon(g, q),
-        _ => g.fill(q.inset(q.w * 0.06), q.w * 0.22, rgba(0x8E8E93, 0.55 * op)),
+        _ => {
+            let icons = [(0x1477DD,0xE714), (0x187D88,0xE8A5), (0xCC4270,0xE8D6), (0x64778E,0xE74D)];
+            let (color, glyph) = icons[i % icons.len()];
+            g.fill(q.inset(q.w * 0.04), q.w * 0.22, rgba(color, op));
+            g.glyph(glyph, q, q.w * 0.52, rgba(0xFFFFFF, op));
+        }
     }
 }
 
@@ -138,6 +168,24 @@ pub fn card_icon(g: &Gfx, pics: &Pics, i: usize, q: R, op: f32) {
 fn plate(g: &Gfx, r: R, rad: f32) {
     g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0xFFFFFF, 1.0) });
     g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.06) } else { rgba(0, 0.05) }, 0.8);
+}
+/// 浮起来的卡片：下面一圈柔和的影子，加一道强调色的边；k 是浮起的程度
+fn float(g: &Gfx, r: R, rad: f32, k: f32) {
+    if k > 0.0 {
+        for (d, a) in [(9.0, 0.025), (5.0, 0.035), (2.0, 0.05)] { g.fill(R::new(r.x - d, r.y - d + 4.0, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, a * k)); }
+        // 深色的卡片是半透明的，先垫一层，影子才不会透上来
+        if g.dark { g.fill(r, rad, rgba(0x2C2C2F, k)); }
+    }
+    plate(g, r, rad);
+}
+/// 标题旁的小胶囊徽标（如「实验性」）
+fn badge(g: &Gfx, x: f32, cy: f32, text: &str) {
+    let bw = (g.width(text, 11.0, true) + 14.0).ceil();
+    let bh = 20.0;
+    let r = R::new(x, cy - bh / 2.0, bw, bh);
+    g.fill(r, bh / 2.0, rgba(0xFF9F0A, if g.dark { 0.18 } else { 0.14 }));
+    g.stroke(r.inset(0.4), bh / 2.0 - 0.4, rgba(0xFF9F0A, if g.dark { 0.36 } else { 0.32 }), 0.8);
+    g.text(text, r, 11.0, true, Al::C, if g.dark { rgba(0xFFB340, 1.0) } else { rgba(0xB25E00, 1.0) });
 }
 fn mix(a: C, b: C, k: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * k; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
@@ -229,11 +277,96 @@ impl Found {
 /// 卡片要先知道高度才能画底色：测量那一遍记下各组高度，正式绘制时取用
 /// 装着的插件在商店里的情况，见 plug_tip
 #[derive(Default)]
-struct Tip { /** 作者 · 版本 */ meta: String, by: String, repo: String, /** 源代码的网页 */ page: String, /** 有更新时是「旧 → 新」 */ ver: String, /** 等着确认时，要确认的事 */ ask: String, /** 更新按钮 */ up: Option<(&'static str, Act)> }
+struct Tip { /** 作者 · 版本 */ meta: String, by: String, repo: String, /** 源代码的网页 */ page: String, /** 更新卡片专用目标版本（商店版本为空时留空，避免将本地版本误标在商店更新说明上方） */ up_ver: String, /** 等着确认时，要确认的事 */ ask: String, /** 更新按钮 */ up: Option<(&'static str, Act)>, /** 商店中存在此插件条目 */ in_store: bool, /** 有新版本时对应新版本的更新说明 */ up_news: Vec<String>, /** 与本地版本严格一致时来自商店的 (版本, 更新说明) */ same_news: Option<(String, Vec<String>)>, /** 来自商店的作者备注 */ notes: Vec<String> }
+
+thread_local! {
+    /// 单帧设置页两遍排版（dry 测量 + 正式绘制）共享的商店只读快照（Arc 浅拷贝，无 Entry 深拷贝）
+    static FRAME_SHOP: std::cell::RefCell<Option<std::sync::Arc<crate::store::Shop>>> = const { std::cell::RefCell::new(None) };
+}
+fn with_frame_shop<T>(f: impl FnOnce(&crate::store::Shop) -> T) -> T {
+    let snap = FRAME_SHOP.with_borrow(|s| s.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(crate::store::SHOP.lock().unwrap().clone()));
+    f(&snap)
+}
+/// 严格版本匹配：双方版本均非空时必须相等（不因 Have::Same 绕过内存滞后）；仅双空且 Have::Same 时放行
+fn versions_match_for_news(local_ver: &str, store_ver: &str, have: crate::store::Have) -> bool {
+    if !local_ver.is_empty() && !store_ver.is_empty() {
+        local_ver == store_ver
+    } else if local_ver.is_empty() && store_ver.is_empty() {
+        have == crate::store::Have::Same
+    } else {
+        false
+    }
+}
+/// 更新卡片目标版本文案：商店版本号缺失时返回空串（回退通用提示，绝不将本地版本号误标在商店更新说明上方）
+fn update_ver_label(up: bool, local_ver: &str, store_ver: &str) -> String {
+    if !up || store_ver.is_empty() {
+        String::new()
+    } else if !local_ver.is_empty() && local_ver != store_ver {
+        format!("{local_ver} → {store_ver}")
+    } else {
+        store_ver.to_string()
+    }
+}
+
+fn news_heading(ver: &str) -> String {
+    if ver.is_empty() { t!("update.news").into() } else { t!("set.store.news", ver) }
+}
+/// 单卡多段落正文排版（逐段 wrap_kept，避免 panel::fold 不按换行符切段）
+fn draw_paragraphs(r: &mut Rows, paras: &[String]) {
+    let g = r.g;
+    r.row();
+    let mw = r.e() - r.x();
+    let mut ly = r.y + 11.0;
+    for (pi, para) in paras.iter().enumerate() {
+        if pi > 0 { ly += 8.0; }
+        for line in crate::panel::wrap_kept(g, para, 12.5, mw, usize::MAX).iter() {
+            g.text(line, R::new(r.x(), ly, mw, 20.0), 12.5, false, Al::L, g.fg());
+            ly += 20.0;
+        }
+    }
+    r.y = (ly + 11.0).max(r.y + 42.0);
+    r.end();
+}
+/// 单卡内悬挂缩进圆点列表（可在独立小节卡片或更新卡片子行中复用）
+fn draw_bullets(r: &mut Rows, items: &[String], accent_dot: bool, subheading: Option<&str>) {
+    let g = r.g;
+    r.row();
+    let mw = r.e() - r.x();
+    let tw = (mw - 14.0).max(60.0);
+    let mut ly = r.y + 10.0;
+    if let Some(sub) = subheading {
+        g.text(sub, R::new(r.x(), ly, mw, 17.0), 11.5, true, Al::L, g.fg2());
+        ly += 21.0;
+    }
+    let dot = if accent_dot { g.accent } else { g.fg2() };
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 { ly += 5.0; }
+        let lines = crate::panel::wrap_kept(g, item, 12.0, tw, usize::MAX);
+        if !g.dry.get() { g.circle(r.x() + 4.0, ly + 9.5, 2.2, dot); }
+        for line in lines.iter() {
+            g.text(line, R::new(r.x() + 14.0, ly, tw, 19.0), 12.0, false, Al::L, g.fg());
+            ly += 19.0;
+        }
+    }
+    r.y = (ly + 10.0).max(r.y + 40.0);
+}
 struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32, glide: &'a crate::glide::Glide,
-    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str> }
+    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str>, cursor: &'a input::Cursor, /** 日历页正在编辑的来源和草稿 */ cal_src: &'a str, auth: bool, draft: Option<&'a str>, /** 光标的位置，给输入法候选窗定位用 */ caret: &'a std::cell::Cell<(f32, f32)>, /** 条件子项缩进态 */ sub: bool }
+fn cal_key(id: &str, field: &str) -> String { format!("cal:{id}:{field}") }
+pub(crate) fn cal_target(key: &str) -> Option<(&str, &str)> {
+    let (id, field) = key.strip_prefix("cal:")?.rsplit_once(':')?;
+    matches!(field, "name" | "url" | "account" | "pass").then_some((id, field))
+}
+/// 日历来源某个字段当前保存的值；密码取自加密的凭据文件
+fn cal_value(id: &str, field: &str) -> String {
+    if field == "pass" { return crate::caldav::secret(id); }
+    crate::caldav::sources().into_iter().find(|s| s.id == id).map(|s| match field {
+        "name" => s.name, "url" => s.url, "account" => s.account, _ => String::new(),
+    }).unwrap_or_default()
+}
 impl Rows<'_> {
-    fn x(&self) -> f32 { self.cx + 30.0 }
+    fn x(&self) -> f32 { self.cx + if self.sub { 46.0 } else { 30.0 } }
     /// 控件的左、右边缘
     fn l(&self) -> f32 { self.cx + 30.0 + ((self.w - 60.0) * 0.31).clamp(142.0, 220.0) }
     fn e(&self) -> f32 { self.cx + self.w - 30.0 }
@@ -259,6 +392,12 @@ impl Rows<'_> {
     /// 选项、说明里的字也能搜到
     fn more(&self, t: &str) { if let Some(l) = self.log { if let Some(f) = l.borrow_mut().last_mut().filter(|f| (f.tab, f.sec) == (self.tab, self.sec)) { f.more += " "; f.more += t; } } }
     fn over(&self, r: R) -> bool { r.has(self.m.0, self.m.1) && self.m.1 >= self.top && self.m.1 < self.bot }
+    /// 鼠标指着卡片 q 的程度，0..1，移上去、移开都慢慢变。正在滚动时不算：卡片从鼠标下经过，不该一张张亮起来
+    fn warm(&self, key: &str, q: R, calm: bool) -> f32 {
+        if self.g.dry.get() { return 0.0; }
+        let to = if self.over(q) && self.glide.wheel.get().is_none() && !self.glide.held.get() { 1.0 } else { 0.0 };
+        if calm { to } else { self.glide.at_in(&format!("悬{key}"), to, q.inset(-14.0)) }
+    }
     fn hit(&mut self, r: R, a: Act) {
         let (t, b) = (r.y.max(self.top), (r.y + r.h).min(self.bot));
         if b > t { self.hits.push((R::new(r.x, t, r.w, b - t), a)); }
@@ -294,6 +433,16 @@ impl Rows<'_> {
         self.g.text(t, R::new(self.cx + 26.0, self.y, 400.0, 20.0), 13.0, true, Al::L, self.g.fg());
         self.y += 26.0;
     }
+    fn head_badge(&mut self, t: &str, tag: &str) {
+        self.end();
+        self.hd = t.into();
+        self.y += 6.0;
+        self.g.text(t, R::new(self.cx + 26.0, self.y, 400.0, 20.0), 13.0, true, Al::L, self.g.fg());
+        if !self.g.dry.get() && !tag.is_empty() {
+            badge(self.g, self.cx + 26.0 + self.g.width(t, 13.0, true) + 8.0, self.y + 10.0, tag);
+        }
+        self.y += 26.0;
+    }
     fn note(&mut self, t: &str) {
         self.end();
         self.more(t);
@@ -302,15 +451,24 @@ impl Rows<'_> {
         self.noted = self.y;
     }
     fn label(&mut self, t: &str) { self.seen(t, ""); self.g.text(t, R::new(self.x(), self.y, self.l() - self.x(), 38.0), 13.0, false, Al::L, self.g.fg()); }
-    fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) { self.switch_in(t, sub, self.w - 150.0, v, a) }
+    fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) {
+        let key = if let Act::Toggle(k) = a { Some(k) } else { None };
+        self.switch_in(t, sub, self.w - 150.0, v, a);
+        if let Some(k) = key { self.reset_button(k, self.e() - 70.0, (self.last + self.y) * 0.5); }
+    }
     /// sw：说明文字的宽度，右边还有按钮时窄一些
     fn switch_in(&mut self, t: &str, sub: &str, sw: f32, v: bool, a: Act) {
         self.row();
         self.seen(t, sub);
         let g = self.g;
-        let h = if sub.is_empty() { 38.0 } else { 50.0 };
+        let lines = (!sub.is_empty() && g.width(sub, 11.0, false) > sw).then(|| crate::panel::wrap_kept(g, sub, 11.0, sw, usize::MAX));
+        let h = if sub.is_empty() { 38.0 } else { 50.0 + lines.as_ref().map_or(0, |v| v.len().saturating_sub(1)) as f32 * 16.0 };
         g.text(t, R::new(self.x(), self.y + if sub.is_empty() { 0.0 } else { 7.0 }, self.w - 160.0, if sub.is_empty() { h } else { 20.0 }), 13.0, false, Al::L, g.fg());
-        if !sub.is_empty() { g.text(sub, R::new(self.x(), self.y + 26.0, sw, 16.0), 11.0, false, Al::L, g.fg2()); }
+        if let Some(lines) = lines {
+            for (i, line) in lines.iter().enumerate() {
+                g.text(line, R::new(self.x(), self.y + 26.0 + i as f32 * 16.0, sw, 16.0), 11.0, false, Al::L, g.fg2());
+            }
+        } else if !sub.is_empty() { g.text(sub, R::new(self.x(), self.y + 26.0, sw, 16.0), 11.0, false, Al::L, g.fg2()); }
         let b = R::new(self.e() - 40.0, self.y + h / 2.0 - 10.5, 40.0, 21.0);
         let k = self.go(t, "开关", v as u8 as f32);
         g.fill(b, 10.5, mix(g.track(), g.accent, k));
@@ -333,6 +491,31 @@ impl Rows<'_> {
         if link { g.glyph(0xE8A7, R::new(self.e() - 14.0, q.y, 14.0, q.h), 11.0, g.accent); }
         if let Some(a) = a { self.hit(q, a); }
         self.y += q.h;
+    }
+    fn genie_admin(&mut self, prompt: crate::admin::Prompt) {
+        use crate::admin::Prompt;
+        let (tip, label, act) = match prompt {
+            Prompt::Start => (t!("set.genie.admin"), t!("set.admin.start"), Act::StartAdmin),
+            Prompt::Starting => (t!("set.genie.admin"), t!("set.admin.starting"), Act::None),
+            Prompt::Update => {
+                let me = std::env::current_exe().unwrap_or_default().to_string_lossy().to_string();
+                (t!("set.admin.old"), t!("set.admin.update"), Act::Launch(me, "--admin-update".into()))
+            }
+        };
+        self.row();
+        self.seen(label, tip);
+        let g = self.g;
+        let button = g.width(label, 12.0, true) + 26.0;
+        let width = self.e() - self.x() - button - 16.0;
+        let lines = crate::panel::wrap_kept(g, tip, 11.5, width, usize::MAX);
+        let height = (lines.len() as f32 * 17.0 + 16.0).max(46.0);
+        let center = self.y + height / 2.0;
+        let top = center - lines.len() as f32 * 8.5;
+        for (i, line) in lines.iter().enumerate() {
+            g.text(line, R::new(self.x(), top + i as f32 * 17.0, width, 17.0), 11.5, false, Al::L, g.fg2());
+        }
+        self.pill(R::new(self.e() - button, center - 14.0, button, 28.0), label, act);
+        self.y += height;
     }
     /// 显眼的小按钮；动作是 None 时正忙，画得淡
     fn pill(&mut self, q: R, t: &str, a: Act) {
@@ -363,7 +546,7 @@ impl Rows<'_> {
         self.hit(R::new(self.cx + 18.0, self.y, self.w - 36.0, 50.0), a);
         self.y += 50.0;
     }
-    fn flip(&mut self, t: &str, k: &'static str) { let v = self.o.flag(k).is_some_and(|b| *b); self.switch(t, "", v, Act::Toggle(k)); }
+    fn flip(&mut self, t: &str, k: &'static str) { let v = self.o.flag(k).is_some_and(|b| *b); self.switch(t, onboarding::help(k), v, Act::Toggle(k)); }
     fn slide_at(&mut self, t: &str, v: f32, show: &str, a: Act) {
         self.row();
         let g = self.g;
@@ -377,7 +560,9 @@ impl Rows<'_> {
     fn slide(&mut self, t: &str, k: &'static str, show: impl Fn(f32) -> String) {
         let Some((v, lo, hi)) = self.o.num(k) else { return };
         let v = *v;
-        self.slide_at(t, (v - lo) / (hi - lo), &show(v), Act::Slide(k));
+        let value = show(v);
+        self.slide_at(t, (v - lo) / (hi - lo), &value, Act::Slide(k));
+        if self.g.width(&value, 12.0, false) < 40.0 { self.reset_button(k, self.e() - 66.0, self.y - 19.0); }
     }
     /// 右侧分段选择
     fn seg(&mut self, t: &str, x: f32, opts: &[&str], cur: Option<usize>, a: impl Fn(usize) -> Act) {
@@ -408,6 +593,7 @@ impl Rows<'_> {
     fn pick(&mut self, t: &str, k: &'static str, opts: &[&str]) {
         let c = self.o.pick(k).map(|p| *p.0 as usize);
         self.seg(t, self.l(), opts, c, |i| Act::Pick(k, i as u8));
+        if self.g.width(t, 13.0, false) < self.l() - self.x() - 28.0 { self.reset_button(k, self.l() - 26.0, self.y - 19.0); }
     }
     /// 选项很多时用下拉菜单选择
     fn dropdown(&mut self, t: &str, k: &'static str, opts: &'static [&'static str]) {
@@ -520,11 +706,8 @@ impl Rows<'_> {
         let r = R::new(self.l(), self.y + 6.0, self.e() - self.l(), 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
-        // 太长时显示末尾，光标始终可见
-        let mut s = v;
-        while g.width(s, 12.5, false) > r.w - 20.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
-        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, g.fg());
-        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        let cx = self.cursor.draw(g, v, R::new(r.x + 9.0, r.y, r.w - 18.0, r.h), 12.5, false, on);
+        if on && !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
         self.hit(r, a);
         self.y += 38.0;
     }
@@ -537,19 +720,9 @@ impl Rows<'_> {
         let b = R::new(full.x + full.w - 26.0, full.y, 26.0, 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
-        let (show, ink) = if !on && v.is_empty() {
-            (placeholder.unwrap_or(""), g.fg2())
-        } else {
-            (v, g.fg())
-        };
-        let mut s = show;
-        while g.width(s, 12.5, false) > r.w - 20.0 {
-            let mut c = s.chars();
-            if on || !v.is_empty() { c.next(); s = c.as_str(); }
-            else { c.next_back(); s = c.as_str(); }
-        }
-        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, ink);
-        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        let area = R::new(r.x + 9.0, r.y, r.w - 18.0, r.h);
+        let cx = if !on && v.is_empty() { g.text(placeholder.unwrap_or(""), area, 12.5, false, Al::L, g.fg2()); area.x } else { self.cursor.draw(g, v, area, 12.5, false, on) };
+        if on && !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
         g.fill(b, 7.0, g.track());
         if self.over(b) { g.fill(b, 7.0, g.hover()); }
         g.glyph(0xE70D, b, 9.5, g.fg2());
@@ -576,27 +749,30 @@ fn px(v: f32) -> String { format!("{v:.0}") }
 fn pc(v: f32) -> String { format!("{:.0}%", v * 100.0) }
 fn auto_px(v: f32) -> String { if v == 0.0 { t!("set.auto").into() } else { px(v) } }
 
-/// 鼠标在设置窗口的哪条边上：(窗口, 边)，决定光标形状
+/// 鼠标在哪个窗口的什么地方：设置窗口的哪条边，或者能点的东西（HAND），决定光标形状
+const HAND: u8 = 16;
 static EDGE: std::sync::Mutex<(isize, u8)> = std::sync::Mutex::new((0, 0));
 pub fn cursor(h: isize) -> PCWSTR {
     let (w, e) = *EDGE.lock().unwrap();
-    match if w == h { e } else { 0 } { 1 | 2 => IDC_SIZEWE, 4 | 8 => IDC_SIZENS, 5 | 10 => IDC_SIZENWSE, 6 | 9 => IDC_SIZENESW, _ => IDC_ARROW }
+    match if w == h { e } else { 0 } { 1 | 2 => IDC_SIZEWE, 4 | 8 => IDC_SIZENS, 5 | 10 => IDC_SIZENWSE, 6 | 9 => IDC_SIZENESW, HAND => IDC_HAND, _ => IDC_ARROW }
 }
-/// 鼠标移到了设置窗口的 a 上。WM_SETCURSOR 比鼠标移动先到，所以变了就当场换
-pub fn edge(h: isize, a: Option<Act>) {
-    let e = if let Some(Act::WinSize(e)) = a { e } else { 0 };
+/// 鼠标移到了设置窗口的 a 上，或者别的面板里能点的东西上。WM_SETCURSOR 比鼠标移动先到，所以变了就当场换
+pub fn edge(h: isize, a: Option<Act>, hand: bool) {
+    let e = if let Some(Act::WinSize(e)) = a { e } else if hand { HAND } else { 0 };
     let old = std::mem::replace(&mut *EDGE.lock().unwrap(), (h, e));
-    if old.1 != e { unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); } }
+    if old != (h, e) { unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); } }
 }
 
 impl App {
     /// 最大化时左上角的位置，以及最多能有多大：让开顶栏和一直显示的 Dock
     fn prefs_room(&self) -> ((f32, f32), (f32, f32)) {
         let (c, s) = (&self.cfg, self.scale);
+        if let Some((_, w)) = self.other(self.prefs_on) { return ((w.x + 8.0, w.y + 6.0), (w.w - 16.0, w.h - 12.0)); }
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { self.dock.reserve(c) } else { 0.0 };
         let (l, r) = (side(1), side(2));
-        ((l + 8.0, c.bar_top() + 6.0), (sw - l - r - 16.0, sh - c.bar_top() - self.floor(true) - 12.0))
+        let top = c.bar_top() + side(3);
+        ((l + 8.0, top + 6.0), (sw - l - r - 16.0, sh - top - self.floor(true) - 12.0))
     }
     /// 设置窗口的大小：屏幕放不下就缩小
     fn prefs_size(&self, zoom: bool) -> (f32, f32) {
@@ -615,9 +791,9 @@ impl App {
             0 => vec![t!("set.sec.styles"), t!("tab.layout"), t!("set.sec.colors"), t!("set.sec.edge"), t!("tab.icons")],
             1 if self.cfg.dock => vec![t!("set.dock.size"), t!("set.behavior"), t!("set.show")],
             2 if self.cfg.bar => vec![t!("set.sec.main"), t!("set.look"), t!("set.sec.items"), t!("set.time"), t!("set.sec.tray")],
-            APPS => vec![t!("set.sec.main"), t!("set.sec.content")],
-            5 => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
-            9 => {
+            APPS | SWITCHER => vec![t!("set.sec.main"), t!("set.sec.content")],
+            ICONS => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
+            SYS => {
                 let mut v = vec![t!("set.sec.main"), t!("set.update"), t!("set.anim"), t!("bug.title")];
                 if crate::view::displays().len() > 1 { v.push(t!("set.screens")); }
                 v
@@ -626,17 +802,19 @@ impl App {
         }
     }
     fn page(&self, r: &mut Rows) {
+        r.note(tr(onboarding::INTRO[r.tab]));
         match r.tab {
             0 => self.tab_style(r),
             1 => self.tab_dock(r),
             2 => self.tab_bar(r),
             APPS => self.tab_apps(r),
-            4 => self.tab_panel(r),
-            5 => self.tab_icons(r),
+            SWITCHER => self.tab_switcher(r),
+            PANELS => self.tab_panel(r),
+            ICONS => self.tab_icons(r),
             CONTROL => self.tab_control(r),
-            7 => self.tab_note(r),
-            8 => self.tab_keys(r),
-            9 => self.tab_sys(r),
+            NOTES => self.tab_note(r),
+            KEYS => self.tab_keys(r),
+            SYS => self.tab_sys(r),
             ABOUT => self.tab_about(r),
             _ => self.tab_plug(r),
         }
@@ -650,7 +828,7 @@ impl App {
             let secs = self.secs(tab);
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
-                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None };
+                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None, cursor: &input::Cursor::default(), cal_src: "", auth: false, draft: None, caret: &self.caret, sub: false };
                 self.page(&mut r);
                 r.end();
                 if let Some(t) = secs.get(sec) { for f in log.borrow_mut()[n..].iter_mut() { f.path.insert(1, t.to_string()); } }
@@ -673,6 +851,9 @@ impl App {
         // 搜完以后窗口可能变过大小、设置可能改过，位置按现在的算
         let r = self.index(zoom).into_iter().find(|x| (x.tab, x.sec, &x.name, &x.path) == (f.tab, f.sec, &f.name, &f.path)).map_or(f.r, |x| x.r);
         if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.page, p.scroll, p.finding, p.sel) = (f.tab, f.sec, None, (r.y - 90.0).max(0.0), false, 0); p.plug.clear(); }
+        crate::store::clear_ask(None);
+        self.cancel_menu_sub();
+        self.sub = None;
         self.glide.light(r);
         self.draw_pop();
     }
@@ -680,13 +861,50 @@ impl App {
     pub fn find_show(&mut self) {
         let Some(zoom) = self.prefs_mut().map(|p| p.zoom) else { return };
         let vh = self.prefs_size(zoom).1 - TOP - 20.0;
-        self.glide.wheel.set(None);
+        self.glide.cancel_wheel();
         if let Some(p) = self.prefs_mut() { let y = p.sel as f32 * 50.0; p.scroll = p.scroll.clamp((y + 50.0 - vh).max(0.0), y); }
         self.draw_pop();
     }
     /// 提交输入时窗口可能正换在 pop 里，也可能不在
     fn draw_prefs_now(&mut self) { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.draw_pop() } else { self.draw_prefs() } }
 
+    /// 设置页输入框的光标位置交给输入法：拼写串和候选窗跟着光标，不再跑到窗口左上角
+    pub fn ime_follow(&self, p: &Popup) {
+        if !matches!(p.kind, Kind::Settings) || p.focus.is_none() { return; }
+        let (x, y) = self.caret.get();
+        use windows::Win32::UI::Input::Ime::*;
+        let pt = POINT { x: (x * self.scale) as i32, y: (y * self.scale) as i32 };
+        unsafe {
+            let c = ImmGetContext(p.surf.hwnd);
+            if c.0.is_null() { return; }
+            let _ = ImmSetCompositionWindow(c, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, ..Default::default() });
+            let _ = ImmSetCandidateWindow(c, &CANDIDATEFORM { dwStyle: CFS_CANDIDATEPOS, ptCurrentPos: POINT { y: pt.y + (24.0 * self.scale) as i32, ..pt }, ..Default::default() });
+            let _ = ImmReleaseContext(p.surf.hwnd, c);
+        }
+    }
+
+    /// 鼠标一秒能报上千次，每次都挪窗口只会让系统忙不过来：Windows 10 上每帧最多一次，漏掉的由定时器补上
+    pub fn win_drag_paced(&mut self, a: &Act) {
+        let pace = (1000 / self.hz.max(60)).saturating_sub(1).clamp(3, 15) as u128;
+        if let Some(p) = self.pop.as_mut().filter(|_| sys::win10()) {
+            if p.moved.is_some_and(|t| t.elapsed().as_millis() < pace) { return self.timer(crate::app::T_DRAG, 10); }
+            p.moved = Some(std::time::Instant::now());
+        }
+        self.win_drag(a);
+    }
+    /// 补上最后一次被略过的移动
+    pub fn win_drag_late(&mut self) {
+        self.untimer(crate::app::T_DRAG);
+        self.in_prefs(|a| if let Some((_, k)) = a.pop.as_ref().filter(|p| matches!(p.kind, Kind::Settings)).and_then(|p| p.drag.clone()) {
+            if matches!(k, Act::WinMove | Act::WinSize(_)) { a.win_drag(&k); }
+        });
+    }
+    /// 松手：停到鼠标最后的位置，恢复玻璃（随后由调用方重画）
+    pub fn win_drop(&mut self, a: &Act) {
+        self.untimer(crate::app::T_DRAG);
+        if self.pop.as_ref().is_some_and(|p| p.moved.is_some()) { self.win_drag(a); }
+        if let Some(p) = &mut self.pop { p.moved = None; p.surf.lift(false); }
+    }
     /// 拖标题栏移动，拖边和角调大小
     pub fn win_drag(&mut self, a: &Act) {
         let mut c = POINT::default();
@@ -704,6 +922,7 @@ impl App {
             if self.cfg.win == (w, h) { return; }
             self.cfg.win = (w, h);
             p.at = At::Free(at.0, at.1);
+            p.surf.lift(true);
             return self.draw_pop();
         }
         let (mut nx, mut ny) = (c.x - p.grab.0, c.y - p.grab.1);
@@ -715,34 +934,42 @@ impl App {
             p.zoom = false;
             p.grab.0 = ((p.grab.0 as f32 / p.surf.w as f32) * (small.0 + 2.0 * M) * s) as i32;
             (nx, ny) = (c.x - p.grab.0, c.y - p.grab.1);
-        } else { p.surf.shift(nx, ny); }
+        }
+        // 标题栏的中点到了哪块屏，窗口就归哪块屏
+        self.prefs_on = crate::view::mon_at(nx + (if back { small.0 / 2.0 + M } else { p.surf.w as f32 / s / 2.0 } * s) as i32, ny + ((M + 20.0) * s) as i32);
         p.at = At::Free((nx - o.0) as f32 / s + M, (ny - o.1) as f32 / s + M);
-        if back { self.draw_pop(); }
+        // 刚开始拖：先换成不带玻璃的样子
+        if p.surf.lift(true) || back { self.draw_pop(); }
+        if let Some(p) = self.pop.as_mut().filter(|_| !back) { p.surf.shift(nx, ny); }
     }
 
-    pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
-        let (ww, h) = self.prefs_size(p.zoom);
-        let cw = ww - SIDE;
-        let (cx, w) = Self::column(ww);
-        let rad = self.pop_rad(&p.kind);
-        // 内容区不透光：浅灰的底上放白卡片（深色时是近黑的底上放稍亮的卡片），颜色不受壁纸影响；边栏透出磨砂玻璃
-        g.clip(Some(R::new(CX, M, cw, h)));
-        let ground = if g.pal > 0 { g.base(1.0) } else if g.dark { rgba(0x1C1C1E, 1.0) } else { rgba(0xF2F2F7, 1.0) };
-        g.fill(R::new(CX - 40.0, M, cw + 40.0, h), rad, ground);
-        g.clip(None);
-        g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
-        hits.push((R::new(M, M, ww, TOP), Act::WinMove));
-
-        // 红黄绿按钮，鼠标靠近时显示符号
-        let near = R::new(M + 10.0, M + 10.0, 70.0, 28.0).has(p.mouse.0, p.mouse.1);
-        for (i, (c, k)) in [(0xFF5F57, 0xE711), (0xFEBC2E, 0xE738), (0x28C840, 0xE740)].into_iter().enumerate() {
-            let (x, y) = (M + 25.0 + i as f32 * 20.0, M + 24.0);
-            g.circle(x, y, 6.3, rgba(c, 1.0));
-            g.stroke(R::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, rgba(0, 0.14), 0.6);
-            if near { g.glyph(k, R::new(x - 6.0, y - 6.0, 12.0, 12.0), 7.0, rgba(0, 0.62)); }
-            hits.push((R::new(x - 10.0, y - 11.0, 20.0, 22.0), Act::Win(i as u8)));
+    /// Windows 样式的窗口按钮，在右上角，从左到右是最小化、最大化或还原、关闭；左上角空出来写窗口名字。返回最左边在哪
+    fn win_btns(&self, g: &Gfx, p: &Popup, ww: f32, rad: f32, hits: &mut Vec<(R, Act)>) -> f32 {
+        let title = if p.guide.as_ref().is_some_and(|d| !d.paused) { t!("set.win.title") } else { "DeskGlaze" };
+        g.text(title, R::new(M + 12.0, M + 11.0, SIDE - 24.0, 28.0), 13.0, true, Al::L, g.fg());
+        let left = M + ww - 3.0 * BTN.0;
+        for (i, (act, k)) in [(1, 0xE921), (2, if p.zoom { 0xE923 } else { 0xE922 }), (0, 0xE8BB)].into_iter().enumerate() {
+            let b = R::new(left + i as f32 * BTN.0, M, BTN.0, BTN.1);
+            let (on, shut) = (b.has(p.mouse.0, p.mouse.1), act == 0);
+            if on {
+                // 关闭在窗口的角上，底色跟着窗口的圆角走
+                g.clip(Some(b));
+                if shut { g.fill(R::new(b.x - 40.0, b.y, b.w + 40.0, b.h + 40.0), rad, rgba(0xE81123, 1.0)); } else { g.fill(b, 0.0, g.hover()); }
+                g.clip(None);
+            }
+            g.glyph(k, b, 10.0, if on && shut { rgba(0xFFFFFF, 1.0) } else { g.fg() });
+            hits.push((b, Act::Win(act)));
         }
+        left
+    }
 
+
+    /// 普通设置的侧栏和分节。向导只替换导航，复用同一个滚动视口和窗口按钮。
+    fn prefs_nav(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, (cx, w, h, edge): (f32, f32, f32, f32),
+                 (find, store, page, store_title): (bool, bool, Option<&plugin::Plugin>, Option<&str>)) -> (usize, f32) {
+        let secs = if find || page.is_some() || store || store_title.is_some() { vec![] } else { self.secs(p.tab) };
+        let sec = p.sec.min(secs.len().saturating_sub(1));
+        self.guide_link(g, p, hits);
         // 搜索框
         let on = p.focus.as_deref() == Some(FIND);
         let q = R::new(M + 10.0, M + TOP - 4.0, SIDE - 20.0, 30.0);
@@ -752,19 +979,14 @@ impl App {
         hits.push((q, Act::PlugFocus(FIND.into())));
         let t = R::new(q.x + 30.0, q.y, q.w - 54.0, q.h);
         if p.find.is_empty() { g.text(t!("set.find"), t, 12.5, false, Al::L, g.fg2()); }
-        // 太长时显示末尾，光标始终可见
-        let mut s = p.find.as_str();
-        while g.width(s, 12.5, false) > t.w - 4.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
-        g.text(s, t, 12.5, false, Al::L, g.fg());
-        if on { g.fill(R::new(t.x + if s.is_empty() { -2.0 } else { g.width(s, 12.5, false) + 1.0 }, q.y + 7.0, 1.5, 16.0), 0.0, g.accent); }
+        let fcx = p.cursor.draw(g, &p.find, t, 12.5, false, on);
+        if on && !g.dry.get() { self.caret.set((fcx, t.y + 4.0)); }
         if !p.find.is_empty() {
             let x = R::new(q.x + q.w - 26.0, q.y + 4.0, 22.0, 22.0);
             if x.has(p.mouse.0, p.mouse.1) { g.fill(x, 11.0, g.hover()); }
             g.glyph(0xE711, x, 8.0, g.fg2());
             hits.push((x, Act::FindClear));
         }
-        let find = p.finding && !p.find.trim().is_empty();
-
         // 窗口矮时每项收窄一点
         let ty = M + TOP + 36.0;
         let step = ((h - (ty - M) - 8.0) / TABS.len() as f32).min(34.0);
@@ -775,7 +997,11 @@ impl App {
             let want = if !find && p.tab == i { 1.0 } else { 0.0 };
             let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
             if on > 0.0 { g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent }); }
-            if (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
+            if !g.dry.get() {
+                let hot = (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1);
+                let k = self.glide.slow_in(&format!("#over{i}"), hot as u8 as f32, crate::glide::QUICK, r.inset(-1.0));
+                if k > 0.0 { g.fill(r, 9.0, C { a: g.hover().a * k, ..g.hover() }); }
+            }
             let k = (r.h - 5.0).min(21.0);
             let q = R::new(r.x + 8.0, r.y + (r.h - k) / 2.0, k, k);
             g.fill(q, 5.5, rgba(c, 1.0));
@@ -788,22 +1014,25 @@ impl App {
         }
 
         // 标题；插件子页面多一个返回按钮
-        let page = p.page.as_ref().filter(|_| !find).and_then(|id| self.plugins.list.iter().find(|x| x.id == *id));
-        let store = !find && p.page.as_deref() == Some(crate::store::PAGE);
         let mut tx = cx + 24.0;
-        if page.is_some() || store {
+        let back_to = if store_title.is_some() { Some(crate::store::PAGE.to_string()) } else if page.is_some() || store { Some(String::new()) } else { None };
+        if let Some(to) = back_to {
             let b = R::new(cx + 16.0, M + 11.0, 30.0, 28.0);
             g.fill(b, 14.0, g.track());
             if b.has(p.mouse.0, p.mouse.1) { g.fill(b, 14.0, g.hover()); }
             g.glyph(0xE76B, b, 11.0, g.fg());
-            hits.push((b, Act::PlugPage(String::new())));
+            hits.push((b, Act::PlugPage(to)));
             tx = cx + 58.0;
         }
-        g.text(if find { t!("set.find.title") } else { page.map(|x| x.name.as_str()).unwrap_or(if store { t!("set.store") } else { tr(TABS[p.tab].0) }) }, R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
+        let title = if find { t!("set.find.title") } else if let Some(t) = store_title { t } else { page.map(|x| x.name.as_str()).unwrap_or(if store { t!("set.store") } else { tr(TABS[p.tab].0) }) };
+        g.text(title, R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
+        if !g.dry.get() && p.tab == SWITCHER && !find && !store && page.is_none() && store_title.is_none() {
+            badge(g, tx + g.width(title, 17.0, true) + 8.0, M + 26.0, t!("set.experimental"));
+        }
 
         // 插件页的几个动作放在标题右边，滚到哪都点得到；从右往左排
-        if p.tab == PLUG && !find && !store && page.is_none() {
-            let mut x = cx + w - 18.0;
+        if p.tab == PLUG && !find && !store && page.is_none() && store_title.is_none() {
+            let mut x = (cx + w - 18.0).min(edge - 10.0);
             for (t, a) in [(t!("set.plugins.folder"), Act::PlugDir), (t!("set.reload"), Act::PlugReload)] {
                 let bw = g.width(t, 12.5, false) + 26.0;
                 let b = R::new(x - bw, M + 12.0, bw, 28.0);
@@ -816,8 +1045,6 @@ impl App {
         }
 
         // 小节：标题下面的一排，不跟着滚
-        let secs = if find || page.is_some() || store { vec![] } else { self.secs(p.tab) };
-        let sec = p.sec.min(secs.len().saturating_sub(1));
         if !secs.is_empty() {
             let tw: Vec<f32> = secs.iter().map(|t| g.width(t, 12.5, true) + 12.0).collect();
             let sum = tw.iter().sum::<f32>();
@@ -834,36 +1061,87 @@ impl App {
                 hits.push((r, Act::Sec(i)));
             }
         }
+        (sec, if secs.is_empty() { 0.0 } else { 34.0 })
+    }
 
-        let (top, bot) = (M + TOP + if secs.is_empty() { 0.0 } else { 34.0 }, M + h - 1.0);
+    pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        let (ww, h) = self.prefs_size(p.zoom);
+        let cw = ww - SIDE;
+        let (cx, w) = Self::column(ww);
+        let rad = self.pop_rad(&p.kind);
+        // 侧栏保留窗口底色，内容区另铺一层与卡片有明暗差的底色。
+        g.clip(Some(R::new(CX, M, cw, h)));
+        let ground = if g.pal > 0 { g.base(1.0) } else if g.dark { rgba(0x1C1C1E, 1.0) } else { rgba(0xF2F2F7, 1.0) };
+        g.fill(R::new(CX - 40.0, M, cw + 40.0, h), rad, ground);
+        g.clip(None);
+        g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
+        hits.push((R::new(M, M, ww, TOP), Act::WinMove));
+
+        // 窗口按钮，最大化后第三个变成还原。标题右边的东西不能伸到 edge 以右
+        let edge = if self.cfg.win_btn == 1 { self.win_btns(g, p, ww, rad, hits) } else { f32::MAX };
+        // 红黄绿按钮，鼠标靠近时显示符号
+        let near = R::new(M + 10.0, M + 10.0, 70.0, 28.0).has(p.mouse.0, p.mouse.1);
+        for (i, (c, k)) in [(0xFF5F57, 0xE711), (0xFEBC2E, 0xE738), (0x28C840, if p.zoom { 0xE73F } else { 0xE740 })].into_iter().enumerate().filter(|_| edge == f32::MAX) {
+            let (x, y) = (M + 25.0 + i as f32 * 20.0, M + 24.0);
+            g.circle(x, y, 6.3, rgba(c, 1.0));
+            g.stroke(R::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, rgba(0, 0.14), 0.6);
+            if near { g.glyph(k, R::new(x - 6.0, y - 6.0, 12.0, 12.0), 7.0, rgba(0, 0.62)); }
+            hits.push((R::new(x - 10.0, y - 11.0, 20.0, 22.0), Act::Win(i as u8)));
+        }
+
+        let guide = p.guide.as_deref().filter(|g| !g.paused);
+        let find = guide.is_none() && p.finding && !p.find.trim().is_empty();
+        let page = p.page.as_ref().filter(|_| !find && guide.is_none()).and_then(|id| self.plugins.list.iter().find(|x| x.id == *id));
+        let store = guide.is_none() && !find && p.page.as_deref() == Some(crate::store::PAGE);
+        let store_item = p.page.as_deref().filter(|_| !find && guide.is_none()).and_then(crate::store::detail_id);
+        let need_shop = guide.is_none() && !find && (p.tab == PLUG || p.page.is_some());
+        if g.dry.get() {
+            FRAME_SHOP.with_borrow_mut(|slot| *slot = need_shop.then(|| std::sync::Arc::new(crate::store::SHOP.lock().unwrap().clone())));
+        }
+        let store_title = store_item.map(|id| {
+            with_frame_shop(|s| s.list.iter().find(|e| e.id == id).map(|e| e.name.clone())).unwrap_or_else(|| self.plug_name(id).to_string())
+        });
+        let (sec, tabs_height) = if let Some(guide) = guide {
+            guide.chrome(g, p, hits, cx, w, h);
+            (0, 0.0)
+        } else {
+            self.prefs_nav(g, p, hits, (cx, w, h, edge), (find, store, page, store_title.as_deref()))
+        };
+        let (top, bot) = (M + TOP + tabs_height, M + h - if guide.is_some() { 62.0 } else { 1.0 });
         if g.dry.get() { self.tall.borrow_mut().clear(); }
         // 换页时新内容整页原地淡入
-        let k = if g.dry.get() { 1.0 } else { self.glide.page(&if find { "搜索".into() } else { format!("{}/{sec}/{}", p.tab, p.page.as_deref().unwrap_or("")) }) };
+        let k = if g.dry.get() { 1.0 } else { self.glide.page(&if let Some(d) = guide { format!("guide/{}", d.step) } else if find { "搜索".into() } else { format!("{}/{sec}/{}/{}", p.zoom, p.tab, p.page.as_deref().unwrap_or("")) }) };
         let view = R::new(CX, top, cw, bot - top);
-        if !g.dry.get() && (self.glide.turning() || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, cw, bot - top + 3.0)); }
+        if !g.dry.get() {
+            self.glide.view.set(Some(R::new(CX, top - 2.0, cw, bot - top + 3.0)));
+            if self.glide.turning() || self.glide.wheel.get().is_some() { self.glide.rolls(); }
+        }
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let y0 = top - p.scroll;
-        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref() };
-        match page {
-            Some(x) => self.page_plug(&mut r, x, p),
+        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref(), cursor: &p.cursor, cal_src: &p.cal_src, auth: p.cal_auth, draft: p.draft.as_deref(), caret: &self.caret, sub: false };
+        match (guide, page, store_item) {
+            (Some(d), _, _) => self.guide_page(&mut r, d),
+            (_, Some(x), _) => self.page_plug(&mut r, x, p),
+            (_, _, Some(id)) => self.page_store_item(&mut r, id, p),
             _ if store => self.page_store(&mut r, p),
             _ if find => self.page_find(&mut r, p),
             _ => {
                 // 小节里直接从卡片开始的，与上面留一点空
-                if !secs.is_empty() { r.y += 6.0; }
+                if tabs_height > 0.0 { r.y += 6.0; }
                 r.y0 = r.y;
                 self.page(&mut r)
             }
         }
         r.end();
+        if !g.dry.get() { FRAME_SHOP.with_borrow_mut(|slot| *slot = None); }
         let max = (r.y + p.scroll - bot + 14.0).max(0.0);
         g.clip(None);
         if k < 1.0 { g.unlayer(); }
         // 还有内容时在边缘淡出，不生硬地切断
         let solid = C { a: 1.0, ..ground };
         let more = ((max - p.scroll) / 24.0).clamp(0.0, 1.0);
-        if more > 0.0 {
+        if more > 0.0 && guide.is_none() {
             // 与窗口同样的圆角，不从角上溢出去
             g.clip(Some(R::new(CX, bot - 26.0, cw, 27.0)));
             g.wash(R::new(CX - 40.0, bot - 52.0, cw + 39.0, 52.0), rad - 1.0, &[C { a: 0.0, ..solid }, C { a: 0.0, ..solid }, C { a: 0.85 * more, ..solid }]);
@@ -871,11 +1149,18 @@ impl App {
         }
         let under = (p.scroll / 16.0).clamp(0.0, 1.0);
         if under > 0.0 { let l = g.line(); g.fill(R::new(CX, top - 0.7, cw, 0.7), 0.0, C { a: l.a * under, ..l }); }
-        if max > 0.0 {
-            let vh = bot - top;
-            let k = vh / (vh + max);
-            g.fill(R::new(CX + cw - 10.0, top + 2.0 + (vh * (1.0 - k) - 14.0).max(0.0) * p.scroll / max, 4.0, vh * k - 4.0), 2.0, g.track());
+        let rail = (max > 0.0).then(|| crate::launcher::Rail { x: CX + cw - 10.0, top: top + 2.0, bot, at: p.scroll, max });
+        if let Some(r) = rail { r.draw(g, p, hits, C { a: g.track().a * 1.8, ..g.track() }); }
+        if !g.dry.get() {
+            if let Some((q, Act::ResetOption(_))) = hits.iter().rev().find(|(q,_)| q.has(p.mouse.0,p.mouse.1)) {
+                let tip = t!("set.reset");
+                let w = g.width(tip, 12.0, false) + 20.0;
+                let b = R::new(q.x + 12.0 - w / 2.0, q.y - 29.0, w, 26.0);
+                plate(g, b, 7.0);
+                g.text(tip, b, 12.0, false, Al::C, g.fg());
+            }
         }
+        if !g.dry.get() { self.glide.rail.set(rail); }
         // 四边和四角：拖动调大小
         if !p.zoom {
             for (x, w, a) in [(M - 3.0, 8.0, 1u8), (M + 14.0, ww - 28.0, 0), (M + ww - 5.0, 8.0, 2)] {
@@ -967,6 +1252,8 @@ impl App {
             r.dots(t!("set.accent"), &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
             r.note(t!("set.accent.note"));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
+            r.switch(t!("set.desk.ink"), t!("set.desk.ink.sub"), self.cfg.desk_ink, Act::Toggle("desk_ink"));
+            r.pick(t!("set.win.btn"), "win_btn", &["macOS", "Windows"]);
             r.head(t!("set.ui"));
             r.slide(t!("set.ui.scale"), "ui_scale", pc);
             r.switch(t!("set.ui.follow"), t!("set.ui.follow.sub"), self.cfg.text_follow, Act::Toggle("text_follow"));
@@ -984,14 +1271,16 @@ impl App {
         r.head(t!("set.dock.material"));
         r.pick(t!("set.material"), "style", &[t!("set.frost"), t!("set.liquid"), t!("set.clear"), t!("set.solid")]);
         r.slide(t!("set.tint"), "alpha", pc);
-        r.switch(t!("set.lens"), t!("set.lens.sub"), self.cfg.lens, Act::Toggle("lens"));
-        if self.cfg.lens && !crate::lens::on() { r.note(if sys::win10() { t!("set.lens.old") } else { t!("set.lens.off") }); }
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
+        if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
         r.head(t!("set.edge"));
         r.dropdown(t!("set.finish"), "finish", &crate::config::FINISHES);
         r.slide(t!("set.border"), "edge", pc);
         r.slide(t!("set.shadow"), "shadow", pc);
+        r.slide(t!("set.shadow.dist"), "shadow_dist", pc);
+        r.slide(t!("set.shadow.angle"), "shadow_angle", |v| format!("{v:.0}°"));
+        r.note(t!("set.shadow.note"));
         r.pick(t!("set.pills"), "bar_pill", &[t!("set.pills.off"), t!("set.pills.zone"), t!("set.pills.module")]);
     }
 
@@ -1196,32 +1485,34 @@ impl App {
             r.flip(t!("set.dock.show"), "dock");
             if !self.cfg.dock { if !self.cfg.has("start") { r.note(t!("set.dock.none")); } return; }
             r.head(t!("set.dock.size"));
-            r.pick(t!("set.place"), "dock_pos", &[t!("set.bottom"), t!("set.left.side"), t!("set.right.side")]);
+            r.pick(t!("set.place"), "dock_pos", &[t!("set.bottom"), t!("set.left.side"), t!("set.right.side"), t!("set.top")]);
             r.slide(t!("set.icon.size"), "icon", px);
             r.slide(t!("set.icon.gap"), "gap", px);
             r.slide(t!("set.dock.min"), "dock_w", |v| if v == 0.0 { t!("set.auto").into() } else { format!("{v:.0}%") });
             r.slide(t!("set.dock.extra"), "dock_h", px);
             r.slide(t!("set.dock.margin"), "margin", px);
             r.slide(t!("set.radius"), "radius", |v| pc(v * 2.0));
-            if self.cfg.dock_pos == 0 { r.pick(t!("set.align"), "align", &[t!("set.align.left"), t!("set.align.center"), t!("set.align.right")]); } else { r.pick(t!("set.align"), "align", &[t!("set.align.top"), t!("set.align.center"), t!("set.align.bottom")]); }
+            if matches!(self.cfg.dock_pos, 0 | 3) { r.pick(t!("set.align"), "align", &[t!("set.align.left"), t!("set.align.center"), t!("set.align.right")]); } else { r.pick(t!("set.align"), "align", &[t!("set.align.top"), t!("set.align.center"), t!("set.align.bottom")]); }
             return;
         }
         if r.sec == 1 {
+            self.guide_demo(r, self.cfg.o);
             r.flip(t!("set.magnify"), "magnify");
             if self.cfg.magnify { r.slide(t!("set.magnify.scale"), "mag_scale", |v| format!("{v:.2}x")); }
             r.flip(t!("set.dock.hide"), "autohide");
             if self.cfg.autohide {
                 r.pick(t!("set.dock.hide.when"), "hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
                 r.slide(t!("set.dock.hide.wait"), "hide_wait", |v| t!("set.dock.hide.secs", format!("{v:.1}")));
-                r.note(t!("set.dock.hide.note"));
             } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
             r.flip(t!("set.previews"), "previews");
             if self.cfg.previews { r.switch(t!("set.glance"), t!("set.glance.sub"), self.cfg.glance, Act::Toggle("glance")); }
             r.flip(t!("set.labels"), "labels");
             if !self.cfg.magnify { r.flip(t!("set.hover"), "hover_box"); }
             r.flip(t!("set.bounce"), "bounce");
+            r.flip(t!("set.notify.bounce"), "notify_bounce");
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
             r.flip(t!("set.click_min"), "click_min");
+            if self.cfg.click_min { r.slide(t!("set.click_gap"), "click_gap", |v| if v < 0.005 { t!("set.off").into() } else { t!("set.dock.hide.secs", format!("{v:.2}")) }); }
             r.flip(t!("set.wheel"), "wheel");
             r.pick(t!("set.middle"), "middle", &[t!("set.middle.new"), t!("set.middle.close"), t!("set.none")]);
             return;
@@ -1233,6 +1524,7 @@ impl App {
         r.flip(t!("set.running"), "show_running");
         r.switch(t!("set.desk.wins"), t!("set.desk.wins.sub"), self.cfg.desk_here, Act::Toggle("desk_here"));
         r.flip(t!("set.bin"), "show_bin");
+        r.switch(t!("set.dock.tray"), t!("set.dock.tray.sub"), self.cfg.dock_tray, Act::Toggle("dock_tray"));
         r.note(t!("set.dock.note"));
     }
 
@@ -1259,7 +1551,7 @@ impl App {
             if self.cfg.zone_of(12) < 3 { r.pick(t!("set.display"), "bar_user", &[t!("set.user.both"), t!("set.user.pic"), t!("set.user.name")]); }
             r.head(t!("set.actions"));
             r.pick(t!("set.scroll"), "bar_wheel", &[t!("set.scroll.volume"), t!("set.scroll.desks"), t!("set.none")]);
-            r.pick(t!("set.double"), "bar_dbl", &[t!("set.none"), t!("set.double.zoom"), t!("set.apps"), t!("set.double.desktop")]);
+            r.dropdown(t!("set.double"), "bar_dbl", &["set.none", "set.double.zoom", "set.apps", "set.double.desktop", "monitor.taskmgr"]);
             return;
         }
         if r.sec == 1 {
@@ -1284,6 +1576,7 @@ impl App {
             r.head(t!("set.modules"));
             self.board(r);
             r.note(t!("set.modules.note"));
+            r.flip(t!("set.pinyin.icon"), "pinyin_icon");
             return;
         }
         if r.sec == 3 {
@@ -1296,9 +1589,13 @@ impl App {
             r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
             r.switch(t!("set.clock_lunar"), "", self.cfg.clock_lunar(), Act::Toggle("clock_lunar"));
             r.switch(t!("set.lunar"), t!("set.lunar.sub"), self.cfg.lunar, Act::Toggle("lunar"));
+            r.switch(t!("set.cal_show"), t!("set.cal_show.sub"), self.cfg.cal_show, Act::Toggle("cal_show"));
             r.flip(t!("set.week_sun"), "week_sun");
             r.note(t!("set.time.pills"));
             r.note(t!("set.time.note"));
+            r.head(t!("cal.sec"));
+            self.calendar_list(r);
+            r.note(t!("cal.foot"));
             return;
         }
         r.head(t!("tab.icons"));
@@ -1323,6 +1620,7 @@ impl App {
         r.slide(t!("set.tray.max"), "tray_max", px);
         if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { let fg = r.g.fg(); r.btns(vec![(t!("set.tray.reset"), fg, Act::TrayAuto)]); }
         r.note(t!("set.tray.note"));
+        if !self.cfg.trays.is_empty() { r.note(t!("set.tray.kept")); }
         if all.iter().any(|&n| tray::twin(&ic[n], &ic)) { r.note(t!("set.tray.twin")); }
     }
 
@@ -1551,6 +1849,9 @@ impl App {
     }
 
     fn tab_note(&self, r: &mut Rows) {
+        r.head(t!("notes.title"));
+        r.pick(t!("set.notes.position"), "notes_pos", &[t!("set.right.side"), t!("set.left.side"), t!("set.notes.follow")]);
+        r.note(t!("set.notes.note"));
         r.head(t!("set.banner"));
         r.flip(t!("set.toasts"), "own_toasts");
         r.flip(t!("set.dnd"), "dnd");
@@ -1558,8 +1859,11 @@ impl App {
         r.slide(t!("set.toast.secs"), "toast_secs", |v| t!("set.seconds", format!("{v:.0}")));
         if !notify::allowed() { r.note(t!("set.notes.allow")); }
         r.head(t!("set.chat"));
+        r.note(t!("set.chat.qq"));
+        r.switch(t!("set.chat.feishu"), t!("set.chat.preview"), self.cfg.preview_feishu, Act::Toggle("preview_feishu"));
+        r.switch(t!("set.chat.dingtalk"), t!("set.chat.preview"), self.cfg.preview_dingtalk, Act::Toggle("preview_dingtalk"));
         r.switch(t!("set.chat.flash"), t!("set.chat.sub"), self.cfg.tray_notes, Act::Toggle("tray_notes"));
-        r.note(t!("set.notes.note"));
+        r.switch(t!("set.chat.blink"), t!("set.chat.blink.sub"), self.cfg.tray_blink, Act::Toggle("tray_blink"));
     }
 
     /// 多显示器：每块屏各自开关顶栏、Dock
@@ -1577,7 +1881,15 @@ impl App {
         let names: Vec<String> = std::iter::once(t!("set.screen.main").to_string()).chain((1..=all.len()).map(|n| t!("set.screen.n", n))).collect();
         let cur = if c.home.is_empty() { Some(0) } else { all.iter().position(|i| i.id == c.home).map(|i| i + 1) };
         r.seg(t!("set.screen.home"), r.l(), &names.iter().map(String::as_str).collect::<Vec<_>>(), cur, |k| Act::Home(k.checked_sub(1).map(|k| all[k].id.clone()).unwrap_or_default()));
+        if c.tray_host && self.plugins.has_slots() {
+            let mut options: Vec<_> = names.iter().map(String::as_str).collect();
+            options[0] = t!("set.screen.all");
+            let current = if c.slot_screen.is_empty() { Some(0) } else { all.iter().position(|v| v.id == c.slot_screen).map(|i| i + 1) };
+            r.seg(t!("set.screen.slot"), r.l(), &options, current, |i| Act::Pick("slot_screen", i as u8));
+            r.note(t!("set.screen.slot.note"));
+        }
         r.switch(t!("set.screen.wins"), t!("set.screen.wins.sub"), c.wins_here, Act::Toggle("wins_here"));
+        if c.wins_here { r.switch(t!("set.screen.jump"), t!("set.screen.jump.sub"), c.wins_jump, Act::Toggle("wins_jump")); }
         r.note(t!("set.screen.note"));
     }
 
@@ -1594,6 +1906,7 @@ impl App {
         r.seg(t!("set.lang.pick"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
         r.head(t!("tab.system"));
         r.flip(t!("set.taskbar"), "hide_taskbar");
+        r.switch(t!("set.desk.dbl"), t!("set.desk.dbl.sub"), self.cfg.desk_dbl, Act::Toggle("desk_dbl"));
         r.flip(t!("set.tray.host"), "tray_host");
         r.switch(t!("set.admin"), t!("set.admin.sub"), self.cfg.admin, Act::Toggle("admin"));
         if self.cfg.admin && crate::admin::stale() {
@@ -1605,7 +1918,14 @@ impl App {
             let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
             r.btns(vec![(t!("set.admin.drop"), fg, Act::Launch(me, "--admin-remove".into()))]);
         }
-        r.switch(t!("set.autostart"), "", crate::autostart::on(), Act::Toggle("autostart"));
+        r.switch(t!("set.autostart"), t!("help.login"), crate::autostart::on(), Act::Toggle("autostart"));
+        r.head(t!("monitor.taskmgr"));
+        let mut buttons = vec![(t!("set.manager.choose"), r.g.fg(), Act::PickManager)];
+        if !self.cfg.task_manager.is_empty() {
+            buttons.push((t!("set.reset"), r.g.fg(), Act::ResetManager));
+        }
+        r.btns(buttons);
+        r.note(if self.cfg.task_manager.is_empty() { t!("set.manager.default") } else { &self.cfg.task_manager });
         r.head(t!("set.config"));
         let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
         let ini = dir().join("config.ini").to_string_lossy().to_string();
@@ -1613,16 +1933,165 @@ impl App {
         r.btns(vec![(t!("set.backup.save"), fg, Act::Backup(true)), (t!("set.backup.load"), fg, Act::Backup(false))]);
         r.note(t!("set.backup.note"));
         r.note(t!("set.backup.care"));
+        self.dav_rows(r);
         let last = crate::backup::LAST.lock().unwrap().clone();
         if !last.is_empty() { r.note(&last); }
         r.btns(vec![(t!("menu.quit"), red, Act::Quit)]);
         r.note(&t!("set.ram", crate::plugin::private_bytes() >> 20));
     }
 
+    /// 备份到 WebDAV
+    fn dav_rows(&self, r: &mut Rows) {
+        use crate::dav;
+        r.head("WebDAV");
+        let (s, fg, red) = (dav::state(), r.g.fg(), rgba(0xFF3B30, 1.0));
+        let mask = "•".repeat(s.acc.pass.chars().count());
+        for (t, k, v) in [(t!("set.dav.url"), dav::URL, &s.acc.url), (t!("set.dav.user"), dav::USER, &s.acc.user), (t!("set.dav.pass"), dav::PASS, &mask)] {
+            let on = r.focus == Some(k);
+            r.field(t, v, on, Act::PlugFocus(k.into()));
+        }
+        if !s.busy.is_empty() { r.note(tr(s.busy)); }
+        else if s.ask {
+            r.note(t!("set.dav.sure"));
+            r.note(t!("set.dav.sure2"));
+            r.btns(vec![(t!("set.dav.yes"), red, Act::Dav(2)), (t!("set.dav.no"), fg, Act::Dav(3))]);
+        } else if !s.acc.url.trim().is_empty() {
+            r.btns(vec![(t!("set.dav.up"), fg, Act::Dav(0)), (t!("set.dav.down"), fg, Act::Dav(1))]);
+        }
+        r.note(t!("set.dav.note"));
+        r.note(t!("set.dav.note2"));
+    }
+
+    /// 「顶栏 → 时间」小节里的日历来源：列表或某个来源的编辑
+    fn calendar_list(&self, r: &mut Rows) {
+        let g = r.g;
+        let fg = g.fg();
+        let sources = crate::caldav::sources();
+        let (err, _) = crate::caldav::status();
+        if !r.cal_src.is_empty() && sources.iter().any(|s| s.id == r.cal_src) { return self.calendar_edit(r); }
+        if sources.is_empty() {
+            let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, 132.0);
+            r.seen_in(q, t!("cal.empty"), t!("cal.foot"));
+            g.text(t!("cal.empty"), R::new(q.x + 20.0, q.y + 26.0, q.w - 40.0, 40.0), 13.0, false, Al::C, g.fg2());
+            r.hit(q, Act::CalSource(3, String::new()));
+            r.y += q.h + 8.0;
+        }
+        for src in &sources {
+            let kind = if src.kind == "caldav" { t!("cal.kind.caldav") } else { t!("cal.kind.ics") };
+            let sub = if src.account.is_empty() { format!("{kind} · {}", t!("cal.noaccount")) } else { format!("{kind} · {}", src.account) };
+            r.row();
+            r.seen(&src.name, &sub);
+            let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, 56.0);
+            if r.over(q) { g.fill(q.inset(3.0), 9.0, g.hover()); }
+            let b = R::new(r.x() + 2.0, r.y + 11.0, 34.0, 34.0);
+            g.fill(b, 9.0, rgba(if src.kind == "caldav" { 0xFF9500 } else { 0x0A84FF }, 0.18));
+            g.glyph(if src.kind == "caldav" { 0xE787 } else { 0xE774 }, b, 15.0, rgba(if src.kind == "caldav" { 0xFF9500 } else { 0x0A84FF }, 1.0));
+            g.text(&src.name, R::new(b.x + 46.0, r.y + 7.0, r.w - 220.0, 22.0), 13.5, true, Al::L, fg);
+            g.text(&sub, R::new(b.x + 46.0, r.y + 28.0, r.w - 220.0, 18.0), 11.0, false, Al::L, g.fg2());
+            let sw = R::new(r.e() - 42.0, r.y + 56.0 / 2.0 - 10.5, 40.0, 21.0);
+            // 动画键用来源 id：同名来源各自独立，不会互相打架导致页面反复重绘
+            let k = r.go(&src.id, "开关", src.enabled as u8 as f32);
+            g.fill(sw, 10.5, mix(g.track(), g.accent, k));
+            g.knob(R::new(sw.x + 2.0 + 13.0 * k, sw.y + 2.0, 23.0, 17.0));
+            r.hit(R::new(q.x, q.y, q.w - 52.0, q.h), Act::CalSource(6, src.id.clone()));
+            r.hit(sw, Act::CalSource(5, src.id.clone()));
+            r.y += q.h;
+            let error = crate::caldav::source_error(&src.id);
+            if !error.is_empty() { r.note(&format!("{}: {error}", t!("cal.failed"))); }
+        }
+        r.end();
+        // 添加：主按钮 CalDAV，旁边一个轻量的 ICS 订阅入口
+        let bw = g.width(t!("cal.add.caldav"), 12.5, false) + 46.0;
+        let b = R::new(r.cx + 18.0, r.y + 6.0, bw, 32.0);
+        g.fill(b, 16.0, g.accent);
+        if r.over(b) { g.fill(b, 16.0, rgba(0xFFFFFF, 0.10)); }
+        g.glyph(0xE710, R::new(b.x + 12.0, b.y, 16.0, b.h), 11.0, rgba(0xFFFFFF, 1.0));
+        g.text(t!("cal.add.caldav"), R::new(b.x + 30.0, b.y, b.w - 42.0, b.h), 12.5, true, Al::L, rgba(0xFFFFFF, 1.0));
+        r.seen(t!("cal.add.caldav"), t!("cal.add.ics"));
+        r.hit(b, Act::CalSource(3, String::new()));
+        let t = t!("cal.add.ics");
+        let w = g.width(t, 12.5, false) + 28.0;
+        let b2 = R::new(b.x + b.w + 8.0, b.y, w, 32.0);
+        if r.over(b2) { g.fill(b2, 16.0, g.hover()); }
+        g.text(t, b2, 12.5, false, Al::C, fg);
+        r.hit(b2, Act::CalSource(4, String::new()));
+        r.y += 46.0;
+        if !err.is_empty() { r.note(&err); }
+    }
+    /// 单个日历来源的编辑（在「顶栏 → 时间」小节内展开）
+    fn calendar_edit(&self, r: &mut Rows) {
+        let g = r.g;
+        let fg = g.fg();
+        let sources = crate::caldav::sources();
+        let (err, _) = crate::caldav::status();
+        let Some(src) = sources.into_iter().find(|s| s.id == r.cal_src) else {
+            r.note(t!("cal.empty"));
+            return;
+        };
+        let cur_focus = r.focus.map(str::to_string);
+        let cur_draft = r.draft.map(str::to_string);
+        let open = |field: &str| cur_focus.as_deref().and_then(cal_target).is_some_and(|(id, f)| id == src.id && f == field);
+        let val = |field: &str| -> String {
+            if open(field) {
+                return cur_draft.clone().unwrap_or_default();
+            }
+            cal_value(&src.id, field)
+        };
+        let back = R::new(r.cx + 18.0, r.y, 74.0, 28.0);
+        if r.over(back) { g.fill(back, 8.0, g.hover()); }
+        g.glyph(0xE72B, R::new(back.x + 4.0, back.y, 16.0, back.h), 11.0, g.accent);
+        g.text(t!("cal.back"), R::new(back.x + 24.0, back.y, back.w - 24.0, back.h), 12.5, true, Al::L, g.accent);
+        r.hit(back, Act::CalSource(7, String::new()));
+        let title = if src.kind == "caldav" { t!("cal.kind.caldav") } else { t!("cal.kind.ics") };
+        g.text(title, R::new(back.x + back.w + 4.0, back.y, 180.0, back.h), 12.5, false, Al::L, g.fg2());
+        r.y += 40.0;
+        r.head(t!("cal.sec"));
+        let key = |field: &str| cal_key(&src.id, field);
+        r.field(t!("cal.name"), &val("name"), open("name"), Act::PlugFocus(key("name")));
+        r.field(if src.kind == "caldav" { t!("cal.url.caldav") } else { t!("cal.url.ics") }, &val("url"), open("url"), Act::PlugFocus(key("url")));
+        let auth = r.auth || src.kind == "caldav";
+        if src.kind == "caldav" || auth {
+            r.field(t!("cal.account"), &val("account"), open("account"), Act::PlugFocus(key("account")));
+            // 密码框始终只画圆点：聚焦编辑时按草稿里真实密码的长度画，草稿本身仍是明文供保存用
+            let focused = open("pass");
+            let shown = if focused { "•".repeat(val("pass").chars().count()) } else if crate::caldav::has_credential(&src.id) { "•".repeat(8) } else { String::new() };
+            let label = if src.kind == "caldav" { t!("cal.pass") } else { t!("cal.pass.optional") };
+            r.field(label, &shown, focused, Act::PlugFocus(key("pass")));
+        }
+        r.note(if src.kind == "caldav" { t!("cal.note.caldav") } else { t!("cal.note.ics") });
+        let error = crate::caldav::source_error(&src.id);
+        if !error.is_empty() { r.note(&format!("{}: {error}", t!("cal.failed"))); }
+        r.end();
+        r.switch(t!("cal.enabled"), "", src.enabled, Act::CalSource(5, src.id.clone()));
+        r.end();
+        let red = rgba(0xFF3B30, 1.0);
+        let bw = 84.0;
+        let left = r.cx + 18.0;
+        let right = r.cx + r.w - 18.0;
+        r.btn(R::new(left, r.y + 4.0, bw, 30.0), t!("cal.delete"), red, Act::CalSource(2, src.id.clone()));
+        if src.kind == "ics" && !auth {
+            let t = t!("cal.auth");
+            let w = g.width(t, 12.5, false) + 32.0;
+            r.btn(R::new(right - bw - 8.0 - w, r.y + 4.0, w, 30.0), t, fg, Act::CalSource(9, src.id.clone()));
+        }
+        r.btn(R::new(right - bw, r.y + 4.0, bw, 30.0), t!("cal.sync"), fg, Act::CalSource(1, src.id.clone()));
+        r.y += 44.0;
+        if !err.is_empty() { r.note(&err); }
+    }
+
     fn sec_anim(&self, r: &mut Rows) {
+        self.guide_demo(r, self.cfg.o);
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
         r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
+        r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
+        if self.cfg.genie {
+            if let Some(prompt) = crate::admin::prompt(self.cfg.admin) { r.genie_admin(prompt); }
+            r.flip(t!("set.genie.min"), "genie_min");
+            r.flip(t!("set.genie.open"), "genie_open");
+            r.flip(t!("set.genie.close"), "genie_close");
+            r.flip(t!("set.genie.tray"), "genie_tray");
+        }
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
         r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
@@ -1664,9 +2133,132 @@ impl App {
         }
     }
 
+    /// 接管 Alt+Tab 的快捷键选择：独立「窗口切换」页和快捷键页都有
+    fn switcher_hotkey(&self, r: &mut Rows) {
+        r.seg(t!("set.hotkey.switcher"), (r.l() - 32.0).max(r.x() + 110.0), &[t!("set.off"), "Alt+Tab"], Some(usize::from(self.cfg.alt_tab)), |i| Act::SwitcherKey(i == 1));
+        r.note(t!("set.hotkey.alttab.note"));
+    }
+
+    fn tab_switcher(&self, r: &mut Rows) {
+        if r.sec == 0 {
+            r.head(t!("set.apps.open"));
+            self.switcher_hotkey(r);
+            if self.cfg.alt_tab {
+                r.switch(t!("set.switcher.here"), t!("set.switcher.here.sub"), self.cfg.switcher_here, Act::Toggle("switcher_here"));
+                r.switch(t!("set.switcher.delay"), t!("set.switcher.delay.sub"), self.cfg.switcher_delay_on, Act::Toggle("switcher_delay_on"));
+                if self.cfg.switcher_delay_on {
+                    r.slide(t!("set.switcher.delay.ms"), "switcher_delay", |v| format!("{v:.0} ms"));
+                }
+                r.switch(t!("set.switcher.skip_full"), t!("set.switcher.skip_full.sub"), self.cfg.alt_tab_skip_full, Act::Toggle("alt_tab_skip_full"));
+            }
+            r.head(t!("set.apps.view"));
+            r.pick(t!("set.material"), "switcher_style", &[t!("set.same.panel"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
+            if self.cfg.switcher_style != 0 { r.slide(t!("set.tint"), "switcher_alpha", pc); }
+            r.slide(t!("set.radius"), "switcher_radius", auto_px);
+            return;
+        }
+        r.slide(t!("set.switcher.size"), "switcher_w", px);
+        r.slide(t!("set.switcher.cols"), "switcher_cols", |v| t!("set.switcher.cols.fmt", format!("{v:.0}")));
+        r.slide(t!("set.switcher.rows"), "switcher_rows", |v| t!("set.switcher.rows.fmt", format!("{v:.0}")));
+        r.slide(t!("set.switcher.gap"), "switcher_gap", px);
+        self.switcher_preview(r);
+        let d = Opts::default();
+        let changed = self.cfg.switcher_w != d.switcher_w
+            || self.cfg.switcher_cols != d.switcher_cols
+            || self.cfg.switcher_rows != d.switcher_rows
+            || self.cfg.switcher_gap != d.switcher_gap;
+        if changed {
+            let fg = r.g.fg();
+            r.btns(vec![(t!("set.switcher.reset"), fg, Act::SwitchReset)]);
+        }
+        r.note(t!("set.switcher.note"));
+    }
+
+    /// 窗口切换器布局实时示意图：拖动滑块时等比展示卡片排布、选中态与悬停态
+    fn switcher_preview(&self, r: &mut Rows) {
+        r.row();
+        r.seen(t!("set.switcher.preview"), "");
+        let g = r.g;
+        let top_y = r.y;
+        let left = r.x();
+        let width = r.e() - left;
+        let box_h = 204.0;
+        let total_h = box_h + 44.0;
+        if !g.dry.get() && top_y < r.bot && top_y + total_h > r.top {
+            let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
+            let lay = crate::switcher::Layout::from_opts(&self.cfg.o, sw, sh);
+            let meta = format!("{:.0}×{:.0} · {} × {} · {:.0}", lay.card_w, lay.card_h, t!("set.switcher.cols.fmt", lay.max_cols), t!("set.switcher.rows.fmt", lay.max_rows), lay.gap);
+            g.text(t!("set.switcher.preview"), R::new(left, top_y + 6.0, 200.0, 22.0), 12.5, false, Al::L, g.fg2());
+            g.text(&meta, R::new(left + 120.0, top_y + 6.0, width - 120.0, 22.0), 11.5, false, Al::R, g.fg2());
+
+            let b = R::new(left, top_y + 32.0, width, box_h);
+            if g.dark {
+                g.wash(b, 12.0, &[0x182548, 0x243A73, 0x3B4C86, 0x263159].map(|c| rgba(c, 1.0)));
+            } else {
+                g.wash(b, 12.0, &[0x7AAAF4, 0x9AC5F8, 0xC6DEF9, 0xE7C9EC].map(|c| rgba(c, 1.0)));
+            }
+            g.clip(Some(b));
+            g.circle(b.x + b.w * 0.22, b.y + b.h * 0.28, 52.0, rgba(0xFF9EC4, if g.dark { 0.26 } else { 0.45 }));
+            g.circle(b.x + b.w * 0.80, b.y + b.h * 0.72, 58.0, rgba(0x7FE3D6, if g.dark { 0.22 } else { 0.48 }));
+
+            let (cols, rows) = (lay.max_cols, lay.max_rows);
+            let out = 12.0f32;
+            let foot = 22.0f32;
+            let raw_w = cols as f32 * lay.card_w + (cols - 1) as f32 * lay.gap + 2.0 * out;
+            let raw_h = rows as f32 * lay.card_h + (rows - 1) as f32 * lay.gap + 2.0 * out + foot;
+            let sc = ((b.w - 32.0) / raw_w).min((b.h - 24.0) / raw_h).clamp(0.12, 0.72);
+            let pw = raw_w * sc;
+            let ph = raw_h * sc;
+            let panel = R::new(b.x + (b.w - pw) / 2.0, b.y + (b.h - ph) / 2.0, pw, ph);
+            let look = self.pop_look(&Kind::Switcher);
+            let rad = (self.pop_rad(&Kind::Switcher) * sc).clamp(4.0, 18.0);
+            let bg_alpha = match look.0 {
+                CLEAR => 0.14,
+                SOLID => look.1.max(0.92),
+                _ => (look.1 * 0.88).clamp(0.28, 0.94),
+            };
+            let bg_c = if g.dark { rgba(0x1E1E24, bg_alpha) } else { rgba(0xF6F6F8, bg_alpha) };
+            let edge = if g.dark { rgba(0xFFFFFF, 0.16) } else { rgba(0x000000, 0.12) };
+            g.fill(panel, rad, bg_c);
+            g.stroke(panel.inset(0.4), (rad - 0.4).max(1.0), edge, 0.9);
+
+            let cw = lay.card_w * sc;
+            let ch = lay.card_h * sc;
+            let gap = lay.gap * sc;
+            let ox = panel.x + out * sc;
+            let oy = panel.y + out * sc;
+            let crad = (6.0 * sc).max(3.0);
+            let head_h = (28.0 * sc).max(6.0);
+            let pad = (8.0 * sc).max(2.0);
+            for i in 0..(cols * rows) {
+                let (c, row) = (i % cols, i / cols);
+                let card = R::new(ox + c as f32 * (cw + gap), oy + row as f32 * (ch + gap), cw, ch);
+                if i == 0 {
+                    g.fill(card, crad, g.hover());
+                    g.stroke(card.inset(0.8), (crad - 0.8).max(2.0), g.accent, 1.8);
+                } else if i == 1 {
+                    g.fill(card, crad, C { a: g.hover().a * 0.72, ..g.hover() });
+                    g.stroke(card.inset(0.4), (crad - 0.4).max(2.0), edge, 0.8);
+                    let xsz = (12.0 * sc).max(6.0);
+                    g.circle(card.x + card.w - xsz * 0.8, card.y + head_h * 0.5, xsz * 0.45, g.hover());
+                } else {
+                    g.fill(card, crad, rgba(if g.dark { 0xFFFFFF } else { 0 }, 0.05));
+                }
+                let thumb = R::new(card.x + pad, card.y + head_h, (card.w - 2.0 * pad).max(4.0), (card.h - head_h - pad).max(4.0));
+                g.fill(thumb, (4.0 * sc).max(2.0), if g.dark { rgba(0x2C2C34, 0.82) } else { rgba(0xFFFFFF, 0.82) });
+            }
+            let bar_w = (pw * 0.42).max(36.0);
+            let bar_y = panel.y + ph - (foot * sc * 0.65).max(8.0);
+            g.fill(R::new(panel.x + (pw - bar_w) / 2.0, bar_y, bar_w, 3.0), 1.5, C { a: 0.45, ..g.fg2() });
+
+            g.clip(None);
+            g.stroke(b.inset(0.5), 12.0, g.line(), 0.8);
+        }
+        r.y += total_h;
+    }
     fn tab_keys(&self, r: &mut Rows) {
         r.head(t!("set.hotkeys"));
-        // 搜索结果里只留应用面板页的那一个
+        // 搜索结果里只留各自独立分类页里的那一个
         if r.log.is_none() { self.apps_key(r); }
         let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
         if !plugs.is_empty() {
@@ -1691,6 +2283,10 @@ impl App {
         r.head(t!("set.hot"));
         for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.dropdown(t, k, &crate::app::CORNERS); }
         r.note(t!("set.hot.note"));
+        if r.log.is_none() {
+            r.head_badge(t!("tab.switcher"), t!("set.experimental"));
+            self.switcher_hotkey(r);
+        }
     }
 
     /// 反馈问题，见 feedback.rs
@@ -1701,17 +2297,15 @@ impl App {
         r.head(t!("bug.what"));
         r.seen(t!("bug.title"), t!("bug.hint"));
         let on = r.focus == Some(feedback::FOCUS);
-        // 随内容变高，太长时只显示末尾，光标始终可见
-        let lines: Vec<String> = d.text.split('\n').flat_map(|l| crate::panel::wrap(g, l, 13.0, r.w - 66.0, usize::MAX)).collect();
+        let lines = input::lines(&d.text, r.w - 66.0, |s| g.width(s, 13.0, false));
         let show = lines.len().clamp(5, 12);
         let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, show as f32 * LINE + 20.0);
         plate(g, q, 12.0);
         if on { g.stroke(q.inset(0.5), 11.5, g.accent, 1.6); }
         let (x, y) = (q.x + 14.0, q.y + 10.0);
         if d.text.is_empty() { g.text(t!("bug.hint"), R::new(x, y, q.w - 28.0, LINE), 13.0, false, Al::L, g.fg2()); }
-        let v = &lines[lines.len().saturating_sub(show)..];
-        for (i, l) in v.iter().enumerate() { g.text(l, R::new(x, y + i as f32 * LINE, q.w - 20.0, LINE), 13.0, false, Al::L, g.fg()); }
-        if on { g.fill(R::new(x + v.last().map_or(0.0, |l| g.width(l, 13.0, false)) + 1.0, y + (v.len().max(1) - 1) as f32 * LINE + 1.5, 1.5, 16.0), 0.0, g.accent); }
+        r.cursor.multiline(g, &d.text, &lines, R::new(x, y, q.w - 28.0, show as f32 * LINE), LINE, on);
+        if on && !g.dry.get() { self.caret.set((x, y + (show.max(1) - 1) as f32 * LINE)); }
         r.hit(q, Act::PlugFocus(feedback::FOCUS.into()));
         r.y += q.h + 10.0;
         r.shut();
@@ -1805,6 +2399,7 @@ impl App {
         r.shut();
         r.y += 10.0;
         let fg = g.fg();
+        r.btns(vec![(t!("guide.replay"), g.accent, Act::Guide(onboarding::Action::Start)), (t!("guide.news"), fg, Act::Guide(onboarding::Action::News))]);
         r.btns(vec![(t!("about.home"), g.accent, web(HOME.into())), (t!("set.update"), fg, Act::Tab(UPDATE)), (t!("bug.title"), fg, Act::Tab(BUG))]);
 
         // GitHub 没有一点就加星的网址，只能打开项目页，写明再点哪里
@@ -1883,31 +2478,38 @@ impl App {
         if r.log.is_some() { for t in [t!("set.plugins.folder"), t!("set.reload")] { r.seen(t, ""); r.shut(); } }
         r.y += 2.0;
         // 商店的入口放在最上面，写明里面有什么：只有一个按钮时容易看漏，不知道有它
-        let left = crate::store::SHOP.lock().unwrap().list.iter().filter(|e| e.have == crate::store::Have::No).count();
+        let (left, banned, kind, kinds, tips, oops) = with_frame_shop(|s| {
+            let left = s.list.iter().filter(|e| e.have == crate::store::Have::No).count();
+            let banned = s.banned.clone();
+            let m: std::collections::HashMap<&str, String> = self.plugins.list.iter().map(|p| (p.id.as_str(), s.kind_of(&p.id, &p.tag))).collect();
+            let v = s.kinds(&m.values().map(String::as_str).collect::<Vec<_>>());
+            let tips: std::collections::HashMap<&str, Tip> = self.plugins.list.iter().map(|p| (p.id.as_str(), self.plug_tip(s, p))).collect();
+            (left, banned, m, v, tips, s.oops.clone())
+        });
         let sub = if left > 0 { t!("set.store.left", left) } else { t!("set.store.what").to_string() };
         let c = R::new(r.cx + 18.0, r.y, r.w - 36.0, 66.0);
         r.seen_in(c, t!("set.store"), &sub);
-        g.fill(c, 12.0, C { a: if r.over(c) { 0.20 } else { 0.13 }, ..g.accent });
-        g.stroke(c.inset(0.5), 11.5, C { a: 0.38, ..g.accent }, 1.0);
-        let q = R::new(c.x + 14.0, c.y + 14.0, 38.0, 38.0);
+        // 系统关了动画就直接变，不慢慢过渡
+        let calm = !self.fx_ok();
+        let up = r.warm("商店", c, calm);
+        g.fill(c, 12.0, C { a: 0.13 + 0.09 * up, ..g.accent });
+        g.stroke(c.inset(0.5), 11.5, C { a: 0.38 + 0.42 * up, ..g.accent }, 1.0);
+        let q = R::new(c.x + 14.0, c.y + 14.0, 38.0, 38.0).inset(-1.5 * up);
         g.fill(q, 10.0, g.accent);
         g.glyph(0xE719, q, 19.0, rgba(0xFFFFFF, 1.0));
         let t = t!("set.store.go");
         let bw = g.width(t, 12.5, true) + 32.0;
         let b = R::new(c.x + c.w - 14.0 - bw, c.y + 18.0, bw, 30.0);
-        let (x, w) = (q.x + 50.0, b.x - q.x - 60.0);
+        let (x, w) = (c.x + 64.0, b.x - c.x - 74.0);
         g.text(t!("set.store"), R::new(x, c.y + 12.0, w, 22.0), 14.5, true, Al::L, g.fg());
         g.text(&sub, R::new(x, c.y + 35.0, w, 17.0), 11.5, false, Al::L, g.fg2());
         g.fill(b, 15.0, g.accent);
         g.text(t, b, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
         r.hit(c, Act::PlugPage(crate::store::PAGE.into()));
         r.y += c.h + 12.0;
-        for (id, why) in &crate::store::SHOP.lock().unwrap().banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
+        for (id, why) in banned.iter() { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
         // 分类和商店的是同一套
-        let (kind, kinds) = { let s = crate::store::SHOP.lock().unwrap(); let m: std::collections::HashMap<&str, String> = self.plugins.list.iter().map(|p| (p.id.as_str(), s.kind_of(&p.id, &p.tag))).collect(); let v = s.kinds(&m.values().map(String::as_str).collect::<Vec<_>>()); (m, v) };
-        let tips: std::collections::HashMap<&str, Tip> = { let s = crate::store::SHOP.lock().unwrap(); self.plugins.list.iter().map(|p| (p.id.as_str(), self.plug_tip(&s, p))).collect() };
         let ups = tips.values().filter(|t| t.up.is_some()).count();
-        let oops = crate::store::SHOP.lock().unwrap().oops.clone();
         if !oops.is_empty() { r.note(&oops); }
         // 选着的那一类可能随着最后一个插件卸载、更新完没有了
         let pick = if r.plug == HAVE || r.plug == UP && ups > 0 || kinds.iter().any(|k| k.0 == r.plug) { r.plug } else { "" };
@@ -1947,8 +2549,9 @@ impl App {
                 // 这一行的底板已经有了
                 r.last = r.y;
                 let slot_err = p.slot_err();
-                let sub = if !slot_err.is_empty() {
-                    slot_err
+                // 区分运行状态/故障提示与普通描述，确保更新预览只替换普通描述、绝不遮盖排障提示
+                let status_sub: Option<String> = if !slot_err.is_empty() {
+                    Some(slot_err)
                 } else if p.is_slot() && p.on {
                     let s = slots.as_ref().unwrap();
                     let mut text: String = if !self.cfg.tray_host {
@@ -1974,13 +2577,13 @@ impl App {
                         t!("slot.wait", p.slot_class)
                     };
                     if !p.err.is_empty() { text += &t!("slot.run.err", p.err); }
-                    text
+                    Some(text)
                 } else if !p.err.is_empty() {
-                    p.err.clone()
+                    Some(p.err.clone())
                 } else if w == plugin::Place::Island && p.on && p.joins() && self.plugins.isle().is_none() {
-                    t!("set.isle.need").into()
+                    Some(t!("set.isle.need").into())
                 } else {
-                    p.desc.clone()
+                    None
                 };
                 let q = R::new(r.e() - 80.0, r.y + 14.0, 28.0, 28.0);
                 // 岛上活动的先后在灵动岛自己的设置页里排
@@ -1990,20 +2593,29 @@ impl App {
                 // 拖动点和上下箭头只在鼠标指着这一行时出现，平时列表干净
                 let line = R::new(r.cx + 18.0, r.y, r.w - 36.0, LINE);
                 let lit = match held { Some(h) => h.0 == n, None => r.over(line) };
-                if lit && held.is_none() { g.fill(line.inset(3.0), 9.0, C { a: g.hover().a * 0.5, ..g.hover() }); }
+                let up = if held.is_none() { r.warm(&p.id, line, calm) } else { 0.0 };
+                if up > 0.0 { g.fill(line.inset(3.0), 9.0, C { a: g.hover().a * 0.75 * up, ..g.hover() }); }
                 if sort && lit {
                     let hot = held.is_some() || r.over(grip);
                     for k in 0..6 { g.circle(grip.x + 8.0 + (k % 2) as f32 * 4.0, grip.y + 23.0 + (k / 2) as f32 * 5.0, 1.1, if hot { g.fg() } else { g.fg2() }); }
                 }
                 let tip = &tips[p.id.as_str()];
                 let room = if sort { 146.0 } else { 90.0 };
-                // 等着再点一次确认的：说明换成要确认什么
-                let sub = if tip.ask.is_empty() { sub } else { tip.ask.clone() };
+                // 优先级：二次风险确认 > 运行状态/异常提示 > 新版本更新摘要 > 普通描述
+                let sub = if !tip.ask.is_empty() {
+                    tip.ask.clone()
+                } else if let Some(st) = status_sub {
+                    st
+                } else if tip.up.is_some() && !tip.up_news.is_empty() {
+                    t!("set.plugins.up.news", tip.up_news[0])
+                } else {
+                    p.desc.clone()
+                };
                 let bw = tip.up.as_ref().map_or(0.0, |u| (g.width(u.0, 12.0, true) + 24.0).max(54.0));
-                self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, &tip.meta, room + if bw > 0.0 { bw + 10.0 } else { 0.0 }, LINE);
+                self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, &tip.meta, room + if bw > 0.0 { bw + 10.0 } else { 0.0 }, LINE, up);
                 if let Some((t, act)) = &tip.up { r.pill(R::new(r.e() - room - bw, r.y - LINE + 15.0, bw, 26.0), t, act.clone()); }
                 r.shut();
-                if p.has_prefs() || p.alive() || p.dresses() || p.place == plugin::Place::Bar {
+                if p.has_prefs() || p.alive() || p.dresses() || p.place == plugin::Place::Bar || tip.up.is_some() || !p.notes.is_empty() || !p.news.is_empty() || !p.about.is_empty() {
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(0xE713, q, 14.0, g.fg2());
                     r.hit(q, Act::PlugPage(p.id.clone()));
@@ -2029,6 +2641,22 @@ impl App {
             r.btns(vec![(t!("set.plugins.first"), g.accent, Act::PlugPage(crate::store::PAGE.into()))]);
         }
         r.note(t!("set.plugins.note"));
+        self.old_rows(r);
+    }
+    /// 换下来的旧插件占了多少，可以清掉
+    fn old_rows(&self, r: &mut Rows) {
+        use crate::catalog::olds::{mb, state};
+        let (s, fg, red) = (state(self.ctl.0 as isize), r.g.fg(), rgba(0xFF3B30, 1.0));
+        if let Some((n, b)) = s.done { r.note(&t!("set.olds.done", n, mb(b))); }
+        let Some(o) = s.now.filter(|o| o.all > 0) else { return };
+        r.note(&t!("set.olds", o.all, mb(o.bytes)));
+        if o.all > o.free { r.note(&t!("set.olds.kept", o.all - o.free)); }
+        if s.busy { r.note(t!("set.olds.busy")); }
+        else if o.free == 0 { }
+        else if s.ask {
+            r.note(&t!("set.olds.sure", o.free, mb(o.free_bytes)));
+            r.btns(vec![(t!("set.olds.yes"), red, Act::PlugOld(2)), (t!("set.dav.no"), fg, Act::PlugOld(0))]);
+        } else { r.btns(vec![(t!("set.olds.clean"), fg, Act::PlugOld(1))]); }
     }
 
     /// 装着的这个在商店里的情况；商店里没有的是空的
@@ -2037,30 +2665,39 @@ impl App {
         let busy = s.busy.as_deref() == Some(e.id.as_str());
         let up = busy || !s.look && e.newer(&p.version);
         let asked = !busy && !s.ask.is_empty() && s.ask == crate::catalog::key(e);
-        let ver = if up && !p.version.is_empty() && !e.version.is_empty() && p.version != e.version { format!("{} → {}", p.version, e.version) } else { p.version.clone() };
+        let up_ver = update_ver_label(up, &p.version, &e.version);
+        let ver = if !up_ver.is_empty() { up_ver.clone() } else { p.version.clone() };
         let mut ask = vec![];
         if asked {
             if let Some(k) = e.pick.as_ref().filter(|k| !k.more.is_empty()) { let t = plugin::perm_text(&plugin::perms(&k.more.join(","))); ask.push(if t.is_empty() { t!("set.store.ask.more").to_string() } else { t!("set.store.ask.perm", t) }); }
             if e.have == crate::store::Have::Edited { ask.push(t!("set.store.ask.edited").into()); }
             if crate::catalog::risky(e) { ask.push(t!("set.store.ask.run").into()); }
         }
+        let same_ver = versions_match_for_news(&p.version_key, &e.version_key, e.have);
         Tip {
             meta: [e.by.as_str(), &ver].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "),
-            by: e.by.clone(), repo: e.repo().into(), page: e.page(), ver, ask: ask.join("；"),
+            by: e.by.clone(), repo: e.repo().into(), page: e.page(), up_ver, ask: ask.join("；"),
             up: up.then(|| if busy { (t!("set.store.busy"), Act::None) } else { (if asked { t!("set.store.ask.go") } else { t!("store.update") }, Act::StoreGet(e.id.clone())) }),
+            in_store: true,
+            up_news: if up { e.news.clone() } else { vec![] },
+            same_news: (!up && same_ver && !e.news.is_empty()).then(|| (e.version.clone(), e.news.clone())),
+            notes: e.notes.clone(),
         }
     }
     /// 插件列表的一行：图标、名称、作者和版本、说明、开关。room：右边留给按钮和开关的宽度
-    fn plug_row(&self, r: &mut Rows, p: &plugin::Plugin, sub: &str, meta: &str, room: f32, h: f32) {
+    fn plug_row(&self, r: &mut Rows, p: &plugin::Plugin, sub: &str, meta: &str, room: f32, h: f32, up: f32) {
         let g = r.g;
         r.row();
         r.seen(&p.name, sub);
+        if !p.desc.is_empty() && sub != p.desc { r.more(&p.desc); }
         // 没启用的淡一些，一眼看出哪些在用
         let k = r.go(&p.id, "开关", p.on as u8 as f32);
         let q = R::new(r.x() + 10.0, r.y + (h - 34.0) / 2.0, 34.0, 34.0);
         if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top {
+            // 鼠标移上来时图标略微放大；图片仍按原来的大小取，不会重新读一份
+            let (size, q) = (q.w, q.inset(-2.0 * up));
             let op = 0.5 + 0.5 * k;
-            match self.icons.pic(&p.dir.join("icon.png").to_string_lossy(), (q.w * self.scale).round() as i32) {
+            match self.icons.pic(&p.dir.join("icon.png").to_string_lossy(), (size * self.scale).round() as i32) {
                 Some(b) => g.image_in(&b, q, 8.0, op),
                 // 没带图片的：按名字定一个颜色，画它在顶栏上的图标或者名称的第一个字
                 None => {
@@ -2100,24 +2737,49 @@ impl App {
         r.y += 4.0;
         r.switch(t!("set.enable"), if x.desc.is_empty() { t!("set.plugins.nodesc") } else { &x.desc }, x.on, Act::Plug(x.id.clone()));
         r.end();
-        let tip = self.plug_tip(&crate::store::SHOP.lock().unwrap(), x);
+        if x.needs_island_update() { r.note(t!("set.isle.upgrade")); }
+        let (tip, oops, busy) = with_frame_shop(|s| {
+            let tip = self.plug_tip(s, x);
+            let oops = (s.oops_id == x.id && !s.oops.is_empty()).then(|| s.oops.clone());
+            (tip, oops, s.busy.is_some())
+        });
         if let Some((t, act)) = &tip.up {
             r.row();
-            r.seen(t!("set.plugins.new"), &tip.ver);
+            r.seen(t!("set.plugins.new"), &tip.up_ver);
             let bw = (g.width(t, 12.0, true) + 28.0).max(64.0);
             let w = r.e() - r.x() - bw - 16.0;
             g.text(t!("set.plugins.new"), R::new(r.x(), r.y + 7.0, w, 20.0), 13.0, true, Al::L, g.fg());
-            g.text(if tip.ask.is_empty() { if tip.ver.is_empty() { t!("set.plugins.new.sub") } else { &tip.ver } } else { &tip.ask }, R::new(r.x(), r.y + 26.0, w, 16.0), 11.0, false, Al::L, g.fg2());
+            g.text(if tip.ask.is_empty() { if tip.up_ver.is_empty() { t!("set.plugins.new.sub") } else { &tip.up_ver } } else { &tip.ask }, R::new(r.x(), r.y + 26.0, w, 16.0), 11.0, false, Al::L, g.fg2());
             r.pill(R::new(r.e() - bw, r.y + 11.0, bw, 28.0), t, act.clone());
             r.y += 50.0;
+            if !tip.up_news.is_empty() {
+                draw_bullets(r, &tip.up_news, true, Some(t!("update.news")));
+            }
+            r.end();
         }
         if !tip.by.is_empty() { r.info(t!("about.author"), &tip.by, None); }
         if !tip.repo.is_empty() { r.info(t!("set.plugins.repo"), &tip.repo, Some(Act::Launch(tip.page.clone(), String::new()))); }
         if !x.version.is_empty() { r.info(t!("set.plugins.ver"), &x.version, None); }
         r.end();
-        let oops = crate::store::SHOP.lock().unwrap().oops.clone();
-        if !oops.is_empty() { r.note(&oops); }
-        for f in &x.fields {
+        if let Some(oops) = oops { r.note(&oops); }
+        let mut group_parent: Option<&str> = None;
+        let mut group_top = 0.0f32;
+        let mut group_bot = 0.0f32;
+        let flush_group = |r: &Rows, parent: &mut Option<&str>, top: f32, bot: f32| {
+            if parent.take().is_some() && !r.g.dry.get() && bot > top {
+                let c = C { a: 0.55, ..r.g.accent };
+                r.g.fill(R::new(r.cx + 33.0, top + 7.0, 3.0, (bot - top - 14.0).max(8.0)), 1.5, c);
+            }
+        };
+        let shown = x.fields_shown(|k| self.cfg.val(&x.id, k));
+        for (fi, f) in x.fields.iter().enumerate() {
+            if !shown.get(fi).copied().unwrap_or(false) { continue; }
+            let is_sub = !f.when.is_empty();
+            let parent = f.when.first().map(|(k, _)| k.as_str());
+            if group_parent != parent {
+                flush_group(r, &mut group_parent, group_top, group_bot);
+            }
+            r.sub = is_sub;
             let v = self.cfg.val(&x.id, &f.key).unwrap_or(&f.def);
             let k = f.key.clone();
             match &f.ctl {
@@ -2144,7 +2806,16 @@ impl App {
                     }
                 }
             }
+            if is_sub {
+                if group_parent.is_none() {
+                    group_parent = parent;
+                    group_top = r.last;
+                }
+                group_bot = r.y;
+            }
         }
+        flush_group(r, &mut group_parent, group_top, group_bot);
+        r.sub = false;
         r.end();
         if let Some(m) = (x.place == plugin::Place::Bar && !x.dresses()).then(|| crate::config::own(&x.id)).flatten() {
             let z = self.cfg.zone_of(m);
@@ -2155,16 +2826,43 @@ impl App {
             self.hotkey_row(r, t!("set.hotkey.panel"), &format!(":plugin:{}", x.id));
             r.end();
         }
+        if x.ext.dock.is_some() && x.place==plugin::Place::Bar {
+            for (key,title,hidden) in [(":bar",t!("set.plugin.bar"),x.ext.hide_bar),(":dock",t!("set.plugin.dock"),x.ext.hide_dock)] {
+                r.switch(title,"",!hidden,Act::PlugSet(key.into(),if hidden {"1"} else {"0"}.into()));
+            }
+            r.end();
+        }
+        for (id, title) in x.ext.commands() {
+            self.hotkey_row(r, title, &format!(":command:{}:{id}",x.id));
+            r.end();
+        }
+        if !x.ext.stats.is_empty() {r.note(&x.ext.stats);}
+        for warning in &x.ext.diagnostics {r.note(warning);}
+        for m in &x.replaces {
+            if let Some(winner) = self.plugins.replacement(&self.cfg,m).map(|i| &self.plugins.list[i]).filter(|p|x.on && p.id!=x.id) {
+                r.note(&format!("{m} → {}",winner.name));
+            }
+        }
         if x.is_slot() && self.plugins.list.iter().filter(|q| q.on && q.is_slot()).count() > 1 {
             r.note(t!("slot.shared"));
         }
         if !x.replaces.is_empty() { r.note(&t!("set.plugins.replaces", x.replaces.iter().filter_map(|m| MODS.iter().find(|k| k.0 == m)).map(|k| tr(k.1)).collect::<Vec<_>>().join("、"))); }
         if !x.looks.is_empty() { r.note(t!("set.plugins.theme")); }
         if !x.art.none() { r.note(t!("set.plugins.icons")); }
-        if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
+        if x.fields.iter().any(|f| f.ctl == Ctl::Text && x.field_shown(f, |k| self.cfg.val(&x.id, k))) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
-        if x.id == plugin::ISLE { self.isle_order(r); self.isle_hush(r); }
+        if x.is_provider() {
+            let active = self.plugins.isle().is_some_and(|p| p.id == x.id);
+            if x.on && !active { r.btns(vec![(t!("set.isle.select"), r.g.fg(), Act::PlugSet(plugin::PROVIDER.into(), x.id.clone()))]); }
+            if active { r.note(t!("set.isle.active")); }
+            r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+            r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
+            let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
+            r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
+            self.isle_order(r);
+            self.isle_hush(r);
+        }
         if let Some(cur) = &x.nic {
             let set = |n: &str| Act::PlugSet(plugin::NIC.into(), n.into());
             let all = sys::NICS.lock().unwrap();
@@ -2175,6 +2873,28 @@ impl App {
             if !cur.is_empty() && !all.is_empty() && !all.iter().any(|n| n.name == *cur) { r.radio(cur, t!("set.nic.gone"), true, set(cur)); }
             r.end();
         }
+        if !tip.in_store && !x.about.is_empty() {
+            r.head(t!("set.store.about"));
+            draw_paragraphs(r, &x.about);
+        }
+        if tip.up.is_none() {
+            let cur_news: Option<(&str, &[String])> = if !x.news.is_empty() {
+                Some((x.version.as_str(), &x.news))
+            } else {
+                tip.same_news.as_ref().map(|(v, n)| (v.as_str(), n.as_slice()))
+            };
+            if let Some((ver, news)) = cur_news {
+                r.head(&news_heading(ver));
+                draw_bullets(r, news, false, None);
+                r.end();
+            }
+        }
+        let plug_notes: &[String] = if !x.notes.is_empty() { &x.notes } else { &tip.notes };
+        if !plug_notes.is_empty() {
+            r.head(t!("set.store.notes"));
+            draw_bullets(r, plug_notes, false, None);
+            r.end();
+        }
         if !x.err.is_empty() { r.note(&x.err); }
         if x.too_new() && x.err.is_empty() { r.note(t!("set.plugins.old")); }
         if !x.perms.is_empty() { r.note(&t!("set.plugins.perms", plugin::perm_text(&x.perms))); } else if !x.js.is_empty() { r.note(t!("set.plugins.noperms")); }
@@ -2182,8 +2902,18 @@ impl App {
         if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); r.note(t!("set.plugins.raw")); }
         let log = crate::plog::last(&x.id, 8);
         if !log.is_empty() { r.note(t!("set.plugins.log")); for l in &log { r.note(l); } }
-        r.btns(vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), (t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
-        r.note(t!("set.uninstall.note"));
+        let mut buttons = vec![];
+        if tip.in_store {
+            buttons.push((t!("set.plugins.detail"), r.g.fg(), Act::PlugPage(crate::store::detail_page(&x.id))));
+        }
+        buttons.push((t!("set.reset"), r.g.fg(), Act::PlugReset));
+        buttons.push((t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())));
+        let instance=x.dir.file_name().is_some_and(|n|n.to_string_lossy()!=x.id);
+        if !instance {
+            buttons.push((t!("set.uninstall"), if busy { r.g.fg2() } else { rgba(0xFF453A, 1.0) }, if busy { Act::None } else { Act::PlugDrop(x.id.clone()) }));
+        }
+        r.btns(buttons);
+        if !instance {r.note(t!("set.uninstall.note"));}
     }
 
     /// 灵动岛的设置页：哪些活动能上岛、谁在前
@@ -2225,7 +2955,7 @@ impl App {
 
     /// 灵动岛的设置页：视频要不要上岛，哪些应用的播放、进度不上岛
     fn isle_hush(&self, r: &mut Rows) {
-        let val = |k| self.cfg.val(plugin::ISLE, k).unwrap_or("");
+        let val = |k| self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or("");
         r.head(t!("set.isle.hush"));
         let on = val(plugin::ISLE_VIDEO) == "1";
         r.switch(t!("set.isle.video"), t!("set.isle.video.sub"), on, Act::PlugSet(plugin::ISLE_VIDEO.into(), if on { "0" } else { "1" }.into()));
@@ -2236,11 +2966,11 @@ impl App {
         r.note(t!("set.isle.hush.note"));
     }
 
-    /// 插件商店：清单、下载源
+    /// 插件商店：清单、下载源（复用单帧 Arc 快照，两遍排版完全一致且不持锁绘制）
     fn page_store(&self, r: &mut Rows, p: &Popup) {
         use crate::store::{self, Have};
         let g = r.g;
-        let s = store::SHOP.lock().unwrap();
+        with_frame_shop(|s| {
         r.y += 4.0;
         let src = self.store_src();
         r.seg(t!("set.source"), r.l() - 70.0, &store::SOURCES.map(tr), Some(src), |i| Act::PlugSet("source".into(), i.to_string()));
@@ -2254,9 +2984,10 @@ impl App {
             _ if crate::dist::on(crate::dist::Role::Store) => t!("set.source.auto.cn"),
             _ => t!("set.source.auto"),
         });
-        for (id, why) in &s.banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
+        for (id, why) in s.banned.iter() { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
         if s.look && !s.loading && s.err.is_empty() { r.note(t!("set.store.look")); }
         if !s.err.is_empty() { r.note(&s.err); }
+        if !s.oops.is_empty() { r.note(&s.oops); }
         if s.late && !s.loading && s.err.is_empty() { r.note(t!("set.store.late")); }
         if s.list.is_empty() { r.note(if s.loading { t!("set.store.loading") } else if s.err.is_empty() { t!("set.store.empty") } else { "" }); }
         r.end();
@@ -2286,8 +3017,8 @@ impl App {
             g.glyph(0xE721, R::new(q.x + 10.0, q.y, 20.0, q.h), 13.0, g.fg2());
             let t = R::new(q.x + 38.0, q.y, q.w - 80.0, q.h);
             if p.query.is_empty() { g.text(t!("set.store.search"), t, 12.5, false, Al::L, g.fg2()); }
-            g.text(&p.query, t, 12.5, false, Al::L, g.fg());
-            if on { g.fill(R::new(t.x + if p.query.is_empty() { -2.0 } else { g.width(&p.query, 12.5, false).min(t.w) + 1.0 }, q.y + 8.0, 1.5, 16.0), 0.0, g.accent); }
+            let qcx = p.cursor.draw(g, &p.query, t, 12.5, false, on);
+            if on && !g.dry.get() { self.caret.set((qcx, t.y + 4.0)); }
             r.hit(q, Act::PlugFocus("find".into()));
             if !p.query.is_empty() {
                 let x = R::new(q.x + q.w - 32.0, q.y + 4.0, 24.0, 24.0);
@@ -2313,12 +3044,16 @@ impl App {
         let px = |n: f32| (n * self.scale).round() as i32;
         // 系统关了动画就不闪
         let calm = !self.fx_ok();
-        // 图片：(位图, 淡入到几分, 还在加载)
+        // 图片：(位图, 淡入到几分, 还在加载)；已缓存但解码失败直接退回静态占位，不再死循环闪烁
         let load = |id: &str, f: &Option<store::File>, n: f32| -> (Option<_>, f32, bool) {
             let Some(f) = f else { return (None, 1.0, false) };
-            let b = if s.pics.contains(&f.sha) { self.icons.pic(&store::pic(f).to_string_lossy(), px(n)) } else if !store::want(&s, self.ctl.0 as isize, id, f, src, self.cfg.val(store::PAGE, "url").unwrap_or("")) { return (None, 1.0, false) } else { None };
+            let cached = s.pics.contains(&f.sha);
+            let b = if cached { self.icons.pic(&store::pic(f).to_string_lossy(), px(n)) } else if !store::want(s, self.ctl.0 as isize, id, f, src, self.cfg.val(store::PAGE, "url").unwrap_or("")) { return (None, 1.0, false) } else { None };
             let mut seen = self.seen.borrow_mut();
-            if b.is_none() { seen.remove(&f.sha); return (None, 0.0, true); }
+            if b.is_none() {
+                seen.remove(&f.sha);
+                return if cached { (None, 1.0, false) } else { (None, 0.0, true) };
+            }
             let k = if calm { 1.0 } else { (seen.entry(f.sha.clone()).or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() / 0.28).min(1.0) };
             (b, 1.0 - (1.0 - k).powi(3), k < 1.0)
         };
@@ -2346,8 +3081,34 @@ impl App {
             let mut y = q.y + 7.0;
             for (t, hot) in v { for l in crate::panel::wrap(g, &t, 11.0, q.w - 20.0, 2) { if y + 15.0 > q.y + q.h { return; } g.text(&l, R::new(q.x + 10.0, y, q.w - 14.0, 15.0), 11.0, false, Al::L, rgba(0xFFFFFF, if hot { 0.95 } else { 0.65 })); y += 15.0; } y += 2.0; }
         };
-        // 会运行脚本的什么都能做，不必再列权限
-        let may = |e: &store::Entry| if e.run { t!("set.store.script").to_string() } else { plugin::perm_text(&e.perms) };
+        // 会运行脚本或带 run 权限保留显著警示，含 external-open 与其他权限用不截断短词胶囊展示，完整说明放详情页
+        let badge_tag = |e: &store::Entry, max_w: f32| -> String {
+            if e.run || e.perms.iter().any(|p| p == "run") { return t!("set.store.script").to_string(); }
+            let mut tags: Vec<&str> = Vec::new();
+            if e.pick.as_ref().is_some_and(|pk| pk.caps.iter().any(|c| c == "external-open")) {
+                tags.push(plugin::perm_short("run"));
+            }
+            for p in &e.perms {
+                let s = plugin::perm_short(p);
+                if !tags.contains(&s) { tags.push(s); }
+            }
+            if tags.is_empty() { return String::new(); }
+            let fits = |s: &str| g.width(s, 10.5, false) + 16.0 <= max_w;
+            if tags.len() <= 2 {
+                let all = tags.join(" · ");
+                if fits(&all) { return all; }
+                if tags.len() == 2 {
+                    let one = format!("{} +1", tags[0]);
+                    if fits(&one) { return one; }
+                }
+                return tags[0].to_string();
+            }
+            let two = format!("{} · {} +{}", tags[0], tags[1], tags.len() - 2);
+            if fits(&two) { return two; }
+            let one = format!("{} +{}", tags[0], tags.len() - 1);
+            if fits(&one) { return one; }
+            tags[0].to_string()
+        };
         // 按钮：(文字, 是否显眼, 动作)
         let deed = |e: &store::Entry| match e.have {
             _ if s.busy.as_deref() == Some(e.id.as_str()) => (t!("set.store.busy"), false, Act::None),
@@ -2359,22 +3120,25 @@ impl App {
             _ => (t!("set.enable"), false, Act::Plug(e.id.clone())),
         };
         if let Some(e) = top {
-            // 左边预览图，右边名称、说明和按钮
+            // 左边预览图，右边名称、说明和按钮；点卡片空白/预览区进入商店详情页
             let c = R::new(r.cx + 18.0, r.y, r.w - 36.0, 164.0);
             let iw = (c.w * 0.5).min(c.h * 2.0);
             r.y += c.h + 12.0;
             if c.y <= r.bot && c.y + c.h >= r.top {
+                r.hit(c, Act::PlugPage(store::detail_page(&e.id)));
+                let up = r.warm(&e.id, c, calm);
+                let c = R { y: c.y - 2.0 * up, ..c };
                 let (shot_b, shot_k, m1) = load(&e.id, &e.preview, c.h * 2.0);
                 let (icon_b, icon_k, m2) = load(&e.id, &e.icon, 40.0);
                 if (m1 || m2) && !calm { self.shimmer.set(true); }
                 let wave = ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0);
                 let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
-                plate(g, c, 14.0);
+                float(g, c, 14.0, up);
                 let shot = R::new(c.x, c.y, iw, c.h);
                 if shot_k < 1.0 { hold(shot, 14.0, m1); }
-                match &shot_b { Some(b) => g.image_fill(b, shot, 14.0, shot_k), None if !m1 => cover(e, shot, 14.0), _ => {} }
+                match &shot_b { Some(b) => g.image_fill(b, shot, 14.0, shot_k, 1.0 + 0.04 * up), None if !m1 => cover(e, shot, 14.0), _ => {} }
                 if asked(e) { quiz(e, shot, 14.0); }
-                g.stroke(c.inset(0.75), 13.5, C { a: 0.55, ..g.accent }, 1.5);
+                g.stroke(c.inset(0.75), 13.5, C { a: 0.55 + 0.35 * up, ..g.accent }, 1.5);
                 let (x, w) = (shot.x + shot.w + 16.0, c.w - iw - 32.0);
                 let tag = t!("set.store.top");
                 let q = R::new(x, c.y + 14.0, g.width(tag, 10.5, true) + 16.0, 19.0);
@@ -2384,8 +3148,8 @@ impl App {
                 if icon_b.is_none() && m2 { hold(q, 9.0, true); }
                 match &icon_b { Some(b) => g.image_in(b, q, 0.0, icon_k), None if m2 => {} None => { g.fill(q, 9.0, g.track()); g.text(&e.name.chars().take(1).collect::<String>(), q, 17.0, true, Al::C, g.fg2()); } }
                 g.text(&e.name, R::new(x + 50.0, q.y, w - 50.0, 22.0), 16.0, true, Al::L, g.fg());
-                r.maker(R::new(x + 50.0, q.y + 22.0, w - 50.0, 16.0), &[by(e), t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh")), may(e)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), e.page());
-                for (n, l) in crate::panel::wrap(g, &e.desc, 11.5, w, 2).iter().enumerate() { g.text(l, R::new(x, c.y + 87.0 + n as f32 * 16.0, w + 4.0, 16.0), 11.5, false, Al::L, g.fg2()); }
+                r.maker(R::new(x + 50.0, q.y + 22.0, w - 50.0, 16.0), &[by(e), t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh")), badge_tag(e, 160.0)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), e.page());
+                for (n, l) in crate::panel::wrap_kept(g, &e.desc, 11.5, w, 2).iter().enumerate() { g.text(l, R::new(x, c.y + 87.0 + n as f32 * 16.0, w + 4.0, 16.0), 11.5, false, Al::L, g.fg2()); }
                 let (t, main, act) = deed(e);
                 let bt = R::new(x, c.y + c.h - 40.0, w.min(110.0), 28.0);
                 if stuck(e) { g.text(t!("set.store.old"), R { w, ..bt }, 12.0, true, Al::L, rgba(0xFF9F0A, 1.0)); } else if main {
@@ -2404,16 +3168,22 @@ impl App {
             let (icon_b, icon_k, m2) = load(&e.id, &e.icon, 34.0);
             if c.y > r.bot || c.y + c.h < r.top { continue; }
             if (m1 || m2) && !calm { self.shimmer.set(true); }
+            // 鼠标移上来：浮起一点，预览图略微放大；点卡片本体进入商店详情页，按钮和作者外链后压入仍优先直达
+            r.hit(c, Act::PlugPage(store::detail_page(&e.id)));
+            let up = r.warm(&e.id, c, calm);
+            let c = R { y: c.y - 3.0 * up, ..c };
             let (t, main, act) = deed(e);
-            plate(g, c, 12.0);
+            float(g, c, 12.0, up);
             let shot = R::new(c.x, c.y, c.w, ph);
             // 流光从左上往右下依次扫过
             let wave = ((self.born.elapsed().as_secs_f32() / 1.3 + 1.0 - (i % cols + i / cols) as f32 * 0.09).fract() * 1.25).min(1.0);
             let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
             if shot_k < 1.0 { hold(shot, 12.0, m1); }
-            match &shot_b { Some(b) => g.image_in(b, shot, 12.0, shot_k), None if !m1 => cover(e, shot, 12.0), _ => {} }
+            match &shot_b { Some(b) => g.image_fill(b, shot, 12.0, shot_k, 1.0 + 0.05 * up), None if !m1 => cover(e, shot, 12.0), _ => {} }
             if asked(e) { quiz(e, shot, 12.0); }
-            let tag = if asked(e) { String::new() } else { may(e) };
+            if up > 0.0 { g.stroke(c.inset(0.75), 11.25, C { a: 0.6 * up, ..g.accent }, 1.5); }
+            let max_tag_w = (c.w - 16.0 - if e.best.is_some() { g.width(t!("set.store.best"), 10.5, true) + 22.0 } else { 0.0 }).max(48.0);
+            let tag = if asked(e) { String::new() } else { badge_tag(e, max_tag_w) };
             if !asked(e) {
                 if e.best.is_some() {
                     let t = t!("set.store.best");
@@ -2430,7 +3200,7 @@ impl App {
                 }
             }
             if !tag.is_empty() {
-                let w = (g.width(&tag, 10.5, false) + 16.0).min(c.w - 16.0 - if e.best.is_some() { g.width(t!("set.store.best"), 10.5, true) + 22.0 } else { 0.0 });
+                let w = (g.width(&tag, 10.5, false) + 16.0).min(max_tag_w);
                 let q = R::new(c.x + c.w - 8.0 - w, c.y + 8.0, w, 20.0);
                 g.fill(q, 10.0, rgba(0, 0.55));
                 g.text(&tag, q, 10.5, false, Al::C, rgba(0xFFFFFF, 0.95));
@@ -2449,7 +3219,7 @@ impl App {
                 g.text(t, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
                 r.hit(bt, act);
             } else { r.btn(bt, t, if matches!(act, Act::None) { g.fg2() } else { g.fg() }, act); }
-            for (n, l) in crate::panel::wrap(g, &e.desc, 11.0, cw - 22.0, if stuck { 1 } else { 2 }).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
+            for (n, l) in crate::panel::wrap_kept(g, &e.desc, 11.0, cw - 22.0, if stuck { 1 } else { 2 }).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
         }
         r.y += found.len().div_ceil(cols) as f32 * (ch + 12.0);
         r.end();
@@ -2459,11 +3229,290 @@ impl App {
         r.end();
         r.note(t!("set.store.note1"));
         r.note(t!("set.store.note2"));
+        });
+    }
+
+    /// 商店插件详情页：复用单帧 Arc 快照无锁绘制，不克隆 Entry，展示头图、完整说明、统一风险与逐项白话权限、仓库与安装管理
+    fn page_store_item(&self, r: &mut Rows, id: &str, _p: &Popup) {
+        use crate::store::{self, Have};
+        let g = r.g;
+        let src = self.store_src();
+        with_frame_shop(|s| {
+        let Some(e) = s.list.iter().find(|e| e.id == id) else {
+            r.y += 10.0;
+            r.note(if s.loading { t!("set.store.loading") } else if !s.err.is_empty() { s.err.as_str() } else { t!("set.store.nomatch") });
+            r.btns(vec![(t!("set.store"), g.fg(), Act::PlugPage(store::PAGE.into()))]);
+            return;
+        };
+        let kind_label = s.label(&e.kind);
+        let banned_why = s.banned.iter().find(|b| b.0 == id).map(|b| b.1.as_str());
+        let oops = (s.oops_id == id && !s.oops.is_empty()).then_some(s.oops.as_str());
+        let list_err = (!s.err.is_empty()).then_some(s.err.as_str());
+        let (loading, look, top_id, ask_key, busy_id) = (s.loading, s.look, s.top.as_str(), s.ask.as_str(), s.busy.as_deref());
+        let prev_cached = e.preview.as_ref().is_some_and(|f| s.pics.contains(&f.sha));
+        let icon_cached = e.icon.as_ref().is_some_and(|f| s.pics.contains(&f.sha));
+        let px = |n: f32| (n * self.scale).round() as i32;
+        let calm = !self.fx_ok();
+        let own_url = self.cfg.val(store::PAGE, "url").unwrap_or("");
+        let load = |f: &Option<store::File>, cached: bool, n: f32| -> (Option<_>, f32, bool) {
+            let Some(f) = f else { return (None, 1.0, false) };
+            let b = if cached {
+                self.icons.pic(&store::pic(f).to_string_lossy(), px(n))
+            } else {
+                if !store::want(s, self.ctl.0 as isize, &e.id, f, src, own_url) { return (None, 1.0, false); }
+                None
+            };
+            let mut seen = self.seen.borrow_mut();
+            if b.is_none() {
+                seen.remove(&f.sha);
+                return if cached { (None, 1.0, false) } else { (None, 0.0, true) };
+            }
+            let k = if calm { 1.0 } else { (seen.entry(f.sha.clone()).or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() / 0.28).min(1.0) };
+            (b, 1.0 - (1.0 - k).powi(3), k < 1.0)
+        };
+        let by = { let n = if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }; if e.version.is_empty() { n.to_string() } else { format!("{n} · {}", e.version) } };
+        let stuck = e.too_new() && !matches!(e.have, Have::Same | Have::Newer);
+        let asked = !ask_key.is_empty() && ask_key == crate::catalog::key(e);
+        let any_busy = busy_id.is_some();
+        let is_busy = busy_id == Some(e.id.as_str());
+        let inst = self.plugins.list.iter().find(|x| x.id == e.id);
+        let (bt_label, main, act) = match e.have {
+            _ if is_busy => (t!("set.store.busy"), false, Act::None),
+            Have::No | Have::Differs | Have::Edited if look => (t!("set.store.get"), false, Act::None),
+            _ if asked => (t!("set.store.ask.go"), true, Act::StoreGet(e.id.clone())),
+            Have::No => (t!("set.store.get"), true, Act::StoreGet(e.id.clone())),
+            _ if e.newer(inst.map_or("", |x| &x.version)) => (t!("store.update"), true, Act::StoreGet(e.id.clone())),
+            _ if inst.is_some_and(|x| x.on) => (t!("set.store.prefs"), false, Act::PlugPage(e.id.clone())),
+            _ => (t!("set.enable"), false, Act::Plug(e.id.clone())),
+        };
+
+        // 顶部头图与操作摘要卡
+        let cw = r.w - 36.0;
+        let ph = (cw * 0.36).round().clamp(144.0, 192.0);
+        let head_h = 74.0;
+        let c = R::new(r.cx + 18.0, r.y + 4.0, cw, ph + head_h);
+        let hero_vis = c.y <= r.bot && c.y + c.h >= r.top;
+        let (shot_b, shot_k, m1) = if hero_vis { load(&e.preview, prev_cached, cw) } else { (None, 1.0, false) };
+        let (icon_b, icon_k, m2) = if hero_vis { load(&e.icon, icon_cached, 44.0) } else { (None, 1.0, false) };
+        if hero_vis && (m1 || m2) && !calm { self.shimmer.set(true); }
+        let wave = ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0);
+        let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
+        float(g, c, 14.0, 0.0);
+        let shot = R::new(c.x, c.y, c.w, ph);
+        let shot_top = R::new(c.x, c.y, c.w, ph + 14.0);
+        g.clip(Some(shot));
+        if shot_k < 1.0 { hold(shot_top, 14.0, m1); }
+        match &shot_b {
+            Some(b) => g.image_fill(b, shot_top, 14.0, shot_k, 1.0),
+            None if !m1 => {
+                g.fill(shot_top, 14.0, rgba(0x232845, 1.0));
+                g.wash(shot_top, 14.0, &[rgba(0x5661A8, 0.75), rgba(0x5661A8, 0.0)]);
+                let n = (shot.h * 0.42).round();
+                let k = R::new(shot.x + (shot.w - n) / 2.0, shot.y + (shot.h - n) / 2.0, n, n);
+                match &icon_b { Some(b) => g.image_in(b, k, 0.0, icon_k), None => g.glyph(0xEA86, k, n * 0.6, rgba(0xFFFFFF, 0.6)) }
+            }
+            _ => {}
+        }
+        g.clip(None);
+        g.fill(R::new(c.x, c.y + ph, c.w, 0.7), 0.0, g.line());
+        let mut bx = c.x + 12.0;
+        if e.best.is_some() {
+            let t = t!("set.store.best");
+            let w = g.width(t, 10.5, true) + 16.0;
+            let q = R::new(bx, c.y + 12.0, w, 20.0);
+            g.fill(q, 10.0, rgba(0xFFB020, 1.0));
+            g.text(t, q, 10.5, true, Al::C, rgba(0x3A2500, 1.0));
+            bx += w + 6.0;
+        }
+        if top_id == e.id {
+            let t = t!("set.store.top");
+            let w = g.width(t, 10.5, true) + 16.0;
+            let q = R::new(bx, c.y + 12.0, w, 20.0);
+            g.fill(q, 10.0, g.accent);
+            g.text(t, q, 10.5, true, Al::C, rgba(0xFFFFFF, 1.0));
+        }
+        let iq = R::new(c.x + 16.0, c.y + ph + 15.0, 44.0, 44.0);
+        if icon_b.is_none() && m2 { hold(iq, 10.0, true); }
+        match &icon_b {
+            Some(b) => g.image_in(b, iq, 0.0, icon_k),
+            None if m2 => {}
+            None => {
+                g.fill(iq, 10.0, g.track());
+                g.text(&e.name.chars().take(1).collect::<String>(), iq, 18.0, true, Al::C, g.fg2());
+            }
+        }
+        let bt_w = if stuck { g.width(t!("set.store.old"), 11.5, true) + 8.0 } else { (g.width(bt_label, 12.5, true) + 32.0).max(76.0) };
+        let bt = R::new(c.x + c.w - 16.0 - bt_w, c.y + ph + 22.0, bt_w, 30.0);
+        if stuck {
+            g.text(t!("set.store.old"), bt, 11.5, true, Al::R, rgba(0xFF9F0A, 1.0));
+        } else if main {
+            g.fill(bt, 15.0, g.accent);
+            if r.over(bt) { g.fill(bt, 15.0, rgba(0xFFFFFF, 0.14)); }
+            g.text(bt_label, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
+            r.hit(bt, act.clone());
+        } else {
+            r.btn(bt, bt_label, if matches!(act, Act::None) { g.fg2() } else { g.fg() }, act.clone());
+        }
+        let tx = iq.x + iq.w + 12.0;
+        let tw = (bt.x - tx - 14.0).max(80.0);
+        g.text(&e.name, R::new(tx, c.y + ph + 15.0, tw, 22.0), 15.5, true, Al::L, g.fg());
+        let sub = [by, kind_label.clone(), t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh"))].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        g.text(&sub, R::new(tx, c.y + ph + 40.0, tw, 18.0), 12.0, false, Al::L, g.fg2());
+        r.y = c.y + c.h + 12.0;
+
+        if look && !loading && list_err.is_none() { r.note(t!("set.store.look")); }
+        if let Some(why) = banned_why { r.note(&t!("set.store.banned", e.name, why)); }
+        if asked {
+            let mut warns: Vec<String> = vec![];
+            if crate::catalog::risky(e) { warns.push(t!("set.store.ask.run").into()); }
+            if let Some(pk) = e.pick.as_ref().filter(|pk| !pk.more.is_empty()) {
+                let pt = plugin::perm_text(&plugin::perms(&pk.more.join(",")));
+                warns.push(if pt.is_empty() { t!("set.store.ask.more").into() } else { t!("set.store.ask.perm", pt) });
+            }
+            if e.have == Have::Edited { warns.push(t!("set.store.ask.edited").into()); }
+            if !warns.is_empty() {
+                r.row();
+                let mw = r.e() - r.x();
+                let mut ly = r.y + 10.0;
+                for w in &warns {
+                    for l in crate::panel::wrap_kept(g, w, 12.0, mw, 4).iter() {
+                        g.text(l, R::new(r.x(), ly, mw, 18.0), 12.0, true, Al::L, rgba(0xFF9F0A, 1.0));
+                        ly += 18.0;
+                    }
+                    ly += 2.0;
+                }
+                r.y = (ly + 8.0).max(r.y + 40.0);
+                r.end();
+            }
+        }
+        if let Some(oops) = oops { r.note(oops); }
+        if let Some(err) = list_err { r.note(err); }
+
+        // 完整简介、作者备注与版本更新内容（严格按版本号对齐，不将旧版或本地开发版更新说明误标到商店不同版本上）
+        let mw = r.e() - r.x();
+        let has_update = inst.is_some() && (is_busy || (!look && e.newer(inst.map_or("", |x| &x.version))));
+        let desc_fallback = [if e.desc.is_empty() { t!("set.plugins.nodesc").to_string() } else { e.desc.clone() }];
+        let about_paras: &[String] = if !e.about.is_empty() {
+            &e.about
+        } else if let Some(x) = inst.filter(|x| !x.about.is_empty()) {
+            &x.about
+        } else {
+            &desc_fallback
+        };
+        let notes_list: &[String] = if !e.notes.is_empty() {
+            &e.notes
+        } else if let Some(x) = inst.filter(|x| !x.notes.is_empty()) {
+            &x.notes
+        } else {
+            &[]
+        };
+        let (news_list, news_ver): (&[String], &str) = if !e.news.is_empty() {
+            (&e.news, e.version.as_str())
+        } else if !has_update {
+            if let Some(x) = inst.filter(|x| !x.news.is_empty() && versions_match_for_news(&x.version_key, &e.version_key, e.have)) {
+                (&x.news, x.version.as_str())
+            } else {
+                (&[], "")
+            }
+        } else {
+            (&[], "")
+        };
+        if has_update && !news_list.is_empty() {
+            r.head(&news_heading(news_ver));
+            draw_bullets(r, news_list, true, None);
+            r.end();
+        }
+        r.head(t!("set.store.about"));
+        draw_paragraphs(r, about_paras);
+        if !notes_list.is_empty() {
+            r.head(t!("set.store.notes"));
+            draw_bullets(r, notes_list, false, None);
+            r.end();
+        }
+        if !has_update && !news_list.is_empty() {
+            r.head(&news_heading(news_ver));
+            draw_bullets(r, news_list, false, None);
+            r.end();
+        }
+
+        // 权限与运行方式：与 catalog::risky 统一口径，高风险警示与声明权限分开展示
+        r.head(t!("set.store.perms"));
+        let has_ext_open = e.pick.as_ref().is_some_and(|pk| pk.caps.iter().any(|c| c == "external-open"));
+        let is_risky = crate::catalog::risky(e);
+        if e.run || has_ext_open {
+            r.row();
+            let title = if e.run { t!("set.store.script") } else { plugin::perm_short("run") };
+            let sub_lines = crate::panel::wrap_kept(g, t!("set.store.ask.run"), 11.5, mw, 4);
+            let h = 30.0 + sub_lines.len().max(1) as f32 * 16.0 + 8.0;
+            g.text(title, R::new(r.x(), r.y + 8.0, mw, 20.0), 13.0, true, Al::L, rgba(0xFF9F0A, 1.0));
+            for (i, l) in sub_lines.iter().enumerate() {
+                g.text(l, R::new(r.x(), r.y + 28.0 + i as f32 * 16.0, mw, 16.0), 11.5, false, Al::L, g.fg2());
+            }
+            r.y += h;
+        }
+        if !is_risky && e.perms.is_empty() {
+            r.row();
+            g.text(t!("set.plugins.noperms"), R::new(r.x(), r.y, mw, 40.0), 12.5, false, Al::L, g.fg2());
+            r.y += 40.0;
+        } else {
+            for perm in &e.perms {
+                if perm == "run" && has_ext_open && !e.run { continue; }
+                r.row();
+                let hot = perm == "run";
+                let sub_lines = crate::panel::wrap_kept(g, plugin::perm_label(perm), 11.5, mw, 4);
+                let h = 30.0 + sub_lines.len().max(1) as f32 * 16.0 + 8.0;
+                g.text(plugin::perm_short(perm), R::new(r.x(), r.y + 8.0, mw, 20.0), 13.0, hot, Al::L, if hot { rgba(0xFF9F0A, 1.0) } else { g.fg() });
+                for (i, l) in sub_lines.iter().enumerate() {
+                    g.text(l, R::new(r.x(), r.y + 28.0 + i as f32 * 16.0, mw, 16.0), 11.5, false, Al::L, g.fg2());
+                }
+                r.y += h;
+            }
+        }
+        r.end();
+        if let Some(pk) = &e.pick {
+            if pk.caps.iter().any(|c| c == "theme") { r.note(t!("set.plugins.theme")); }
+            if pk.caps.iter().any(|c| c == "icons") { r.note(t!("set.plugins.icons")); }
+            if pk.caps.iter().any(|c| c == "search") { r.note(t!("set.plugins.search")); }
+        }
+
+        // 基本信息
+        r.head(t!("set.store.info"));
+        r.info(t!("about.author"), if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }, None);
+        if !e.version.is_empty() {
+            let ver = match inst.filter(|x| !x.version.is_empty() && x.version != e.version && e.newer(&x.version)) {
+                Some(x) => format!("{} → {}", x.version, e.version),
+                None => e.version.clone(),
+            };
+            r.info(t!("set.plugins.ver"), &ver, None);
+        }
+        r.info(t!("set.store.kind"), &kind_label, None);
+        r.info(t!("set.store.times.label"), &store::times(e.installs, crate::lang::code() == "zh"), None);
+        let bytes = e.pick.as_ref().map_or_else(|| e.files.iter().map(|f| f.size).sum::<usize>(), |pk| pk.pack.size);
+        let size_text = if bytes >= 1 << 20 { format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0)) } else if bytes >= 1024 { format!("{:.1} KB", bytes as f64 / 1024.0) } else { format!("{bytes} B") };
+        r.info(t!("set.store.size"), &size_text, None);
+        r.info(t!("set.plugins.repo"), e.repo(), Some(Act::Launch(e.page(), String::new())));
+        r.end();
+
+        if let Some(x) = inst {
+            let mut buttons = vec![];
+            if !matches!(act, Act::PlugPage(_)) && (x.has_prefs() || x.alive() || x.dresses() || x.place == plugin::Place::Bar) {
+                buttons.push((t!("set.store.prefs"), g.fg(), Act::PlugPage(x.id.clone())));
+            }
+            buttons.push((t!("set.plugins.folder"), g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())));
+            let instance = x.dir.file_name().is_some_and(|n| n.to_string_lossy() != x.id);
+            if !instance {
+                buttons.push((t!("set.uninstall"), if any_busy { g.fg2() } else { rgba(0xFF453A, 1.0) }, if any_busy { Act::None } else { Act::PlugDrop(x.id.clone()) }));
+            }
+            r.btns(buttons);
+        }
+        r.note(t!("set.store.note1"));
+        if is_risky { r.note(t!("set.store.note2")); }
+        });
     }
     pub fn store_list(&self, force: bool, gap: u64) { crate::store::refresh(self.ctl.0 as isize, force, gap, self.store_src(), self.cfg.val(crate::store::PAGE, "url").unwrap_or("")); }
     /// 设置窗口重新露面时，要是正停在商店页，也自动取一次新的
     pub fn store_seen(&mut self, gap: u64) {
-        if self.prefs_mut().is_some_and(|p| !p.min && p.page.as_deref() == Some(crate::store::PAGE)) { self.store_list(false, gap); }
+        if self.prefs_mut().is_some_and(|p| !p.min && crate::store::in_store(p.page.as_deref())) { self.store_list(false, gap); }
     }
     /// 停在关于页时，取一次最新的贡献者
     fn people_seen(&mut self) { if self.prefs_mut().is_some_and(|p| !p.min && p.tab == ABOUT) { crate::people::refresh(self.ctl.0 as isize); } }
@@ -2480,7 +3529,64 @@ impl App {
         if self.arts_sync() { self.arts_draw(); }
         self.sync_dock();
         self.plug_sync();
+        self.sanitize_prefs_plugin_edit();
         self.draw_bars();
+    }
+
+    /// 检查当前设置页聚焦的插件文本框或拖动的插件滑块是否仍存在且可见；隐藏或被热更新移除时立即清理草稿、焦点和捕获
+    pub(crate) fn plugin_text_visible(&self, id: &str, k: &str) -> bool {
+        validate_plug_text_visible(&self.plugins.list, &self.cfg, id, self.store_src(), k)
+    }
+    pub(crate) fn plug_focus_allowed(&self, page: &str, k: &str) -> bool {
+        validate_plug_focus(&self.plugins.list, &self.cfg, page, self.store_src(), k)
+    }
+    pub(crate) fn resolve_plug_set(&self, page: &str, k: &str, v: &str) -> Option<(String, String)> {
+        validate_plug_set(&self.plugins.list, &self.cfg, page, k, v)
+    }
+    fn plugin_slider_visible(&self, id: &str, k: &str) -> bool {
+        self.plugins.list.iter().find(|x| x.id == id)
+            .and_then(|x| x.fields.iter().find(|f| f.key == k && matches!(f.ctl, Ctl::Slider { .. })).map(|f| x.field_shown(f, |pk| self.cfg.val(&x.id, pk))))
+            .unwrap_or(false)
+    }
+    pub fn sanitize_prefs_plugin_edit(&mut self) {
+        let state = self.prefs_mut().map(|p| (p.page.clone(), p.focus.clone(), p.drag.as_ref().map(|(_, a)| a.clone())));
+        let Some((Some(id), focus, drag)) = state else { return };
+        if id.is_empty() || (id.starts_with(':') && id != crate::store::PAGE) { return; }
+        if let Some(fk) = focus.filter(|k| k != FIND && k != feedback::FOCUS && !crate::dav::mine(k) && cal_target(k).is_none() && !(id == crate::store::PAGE && k == "find")) {
+            if !self.plugin_text_visible(&id, &fk) {
+                if let Some(p) = self.prefs_mut() {
+                    p.focus = None;
+                    p.cursor = input::Cursor::default();
+                    p.draft = None;
+                    if p.cancel_selection_drag() {
+                        unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
+                    }
+                    unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
+                }
+            }
+        }
+        match drag {
+            Some(Act::PlugSlide(sk)) if !self.plugin_slider_visible(&id, &sk) => {
+                if let Some(p) = self.prefs_mut() {
+                    p.drag = None;
+                    p.slid = None;
+                    p.prefs_pressed = false;
+                    unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
+                }
+            }
+            Some(Act::PlugFocus(dk)) if !self.plug_focus_allowed(&id, &dk) => {
+                if let Some(p) = self.prefs_mut() {
+                    if p.cancel_selection_drag() {
+                        unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if matches!(&self.sub, Some(Popup { kind: Kind::Menu(items), .. }) if items.iter().any(|m| matches!(&m.act, Act::PlugSet(mk, mv) if self.resolve_plug_set(&id, mk, mv).is_none()))) {
+            self.cancel_menu_sub();
+            self.sub = None;
+        }
     }
 
     // ---------- 窗口 ----------
@@ -2498,34 +3604,51 @@ impl App {
 
     /// 打开、还原或切到前台
     pub fn open_prefs(&mut self) {
+        self.show_prefs(false);
+    }
+    pub fn open_guide(&mut self) { self.show_prefs(true); }
+    fn show_prefs(&mut self, first: bool) {
         // 设置窗口只在主位的屏上
-        if self.away() { return self.home(|a| a.open_prefs()); }
+        if self.away() { return self.home(|a| a.show_prefs(first)); }
         self.pop_fx();
         if self.prefs.is_none() {
             let Ok(s) = self.prefs_surf() else { return };
             // 上次关掉时停在哪一页不算数：新开的窗口直接就位，否则整页一边淡入一边跟着窗口滑进来，每帧都要重画
+            let still = self.glide.still.get();
             self.glide = Default::default();
+            self.glide.still.set(still);
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
+            if let Some(p) = &mut self.prefs { onboarding::init(p, first); }
+            self.prefs_on = 0;
         }
         let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
         if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
-        if hid { self.store_seen(5); self.people_seen(); }
+        if hid { crate::store::clear_ask(None); self.store_seen(5); self.people_seen(); }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
+            let ph = p.surf.hwnd.0 as isize;
             p.surf.raise();
             #[cfg(not(feature = "shot"))]
             unsafe { let _ = SetForegroundWindow(p.surf.hwnd); }
+            if tasks::is_fg_for(ph) {
+                self.touch_mru(ph);
+            }
         }
         self.sync_dock();
     }
-    /// 切页或失焦时结束输入和拖动，普通按压也不能留到下一页。
-    pub fn finish_prefs(&mut self) {
-        self.commit();
-        let Some(p) = self.prefs_mut() else { return };
+    /// 切页或失焦时结束输入和拖动，普通按压也不能留到下一页。返回 false 表示当前输入保存失败，调用方应中止切换（但拖动/鼠标捕获仍须完整释放）
+    pub fn finish_prefs(&mut self) -> bool {
+        let ok = self.commit();
+        self.glide.held.set(false);
+        let Some(p) = self.prefs_mut() else { return ok };
         p.prefs_pressed = false;
-        let Some((_, a)) = p.drag.take() else { return };
+        // 正拖着滚动条时切走了：松手的消息不会再来
+        if p.grip.take().is_some() { unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } } }
+        let Some((_, a)) = p.drag.take() else { return ok };
         let moved = std::mem::take(&mut p.base).w > 0.0;
         p.carry = None;
+        p.moved = None;
+        let land = p.surf.lift(false);
         unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
         match a {
             Act::ModGrip(_) if moved => self.mod_apply(),
@@ -2534,41 +3657,48 @@ impl App {
             Act::WinSize(_) => { self.save_cfg(); }
             _ => {}
         }
+        // 拖到一半被打断：玻璃也要恢复
+        if land { self.draw_prefs_now(); }
+        ok
     }
-    fn load_prefs_plugins(&mut self) {
+    fn load_prefs_plugins(&mut self) -> bool {
         // load 会覆盖插件的设置快照，先让运行中的插件收到 set。
-        self.finish_prefs();
+        if !self.finish_prefs() { return false; }
         self.plugins.load(&self.cfg, false);
+        true
     }
-    /// 打开设置并直达某个插件的详细设置页（如 `:settings:capybara`）
-    pub fn open_plugin_settings(&mut self, id: &str) { self.open_plugin_settings_in(id, false); }
-    pub fn open_plugin_settings_from_script(&mut self, id: &str) { self.open_plugin_settings_in(id, true); }
-    fn open_plugin_settings_in(&mut self, id: &str, from_script: bool) {
+    /// 打开设置并直达某个插件的详细设置页（如 `:settings:capybara`）；若当前草稿保存失败则中止并返回 false
+    pub fn open_plugin_settings(&mut self, id: &str) -> bool { self.open_plugin_settings_in(id, false) }
+    pub fn open_plugin_settings_from_script(&mut self, id: &str) -> bool { self.open_plugin_settings_in(id, true) }
+    fn open_plugin_settings_in(&mut self, id: &str, from_script: bool) -> bool {
         if self.away() { return self.home(|a| a.open_plugin_settings_in(id, from_script)); }
-        if from_script && self.prefs.as_ref().is_some_and(Popup::prefs_busy) { return; }
-        if id.is_empty() { if !from_script { self.open_prefs(); } return; }
+        if from_script && self.prefs.as_ref().is_some_and(Popup::prefs_busy) { return false; }
+        if id.is_empty() { if !from_script { self.open_prefs(); } return false; }
         // 全部禁用时可能还没读清单。先确认插件存在，免得无效跳转也提交草稿。
         let loaded = self.plugins.list.iter().any(|x| x.id == id);
         if !loaded && !id.contains(['/', '\\', ':']) && id != "." && id != ".." && plugin::user_dir().join(id).join("plugin.ini").is_file() {
-            if from_script { self.plugins.load(&self.cfg, false); } else { self.load_prefs_plugins(); }
+            if from_script { self.plugins.load(&self.cfg, false); } else if !self.load_prefs_plugins() { return false; }
         }
         let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) else {
             if !from_script { self.open_prefs(); }
-            return;
+            return false;
         };
-        if loaded && !from_script { self.finish_prefs(); }
-        self.glide.wheel.set(None);
+        if loaded && !from_script && !self.finish_prefs() { return false; }
+        self.glide.cancel_wheel();
+        crate::store::clear_ask(None);
+        self.cancel_menu_sub();
+        self.sub = None;
         self.open_prefs();
+        let Some(p) = self.prefs_mut() else { return false };
+        (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id.into()));
+        p.query.clear();
+        p.unfind();
         if nic { sys::nics_async(self.ctl); }
-        if let Some(p) = self.prefs_mut() {
-            (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id.into()));
-            p.query.clear();
-            p.unfind();
-        }
         self.draw_prefs();
+        true
     }
     fn prefs_surf(&self) -> windows::core::Result<Surface> {
-        let s = Surface::plain(&self.g, SURF_CLASS, self.scale)?;
+        let s = Surface::swift(&self.g, SURF_CLASS, true, self.scale)?;
         s.normal();
         unsafe { let _ = ImmAssociateContextEx(s.hwnd, Default::default(), 0); }
         Ok(s)
@@ -2585,7 +3715,13 @@ impl App {
         self.pop_fx();
         let front = unsafe { GetForegroundWindow() };
         match &mut self.prefs {
-            Some(p) if !p.min && p.surf.hwnd == front && self.cfg.click_min => { p.minimize(); self.dock.dirty = true; }
+            Some(p) if !p.min && p.surf.hwnd == front && self.cfg.click_min => {
+                crate::store::clear_ask(None);
+                p.minimize();
+                self.dock.dirty = true;
+                self.cancel_menu_sub();
+                self.sub = None;
+            }
             _ => self.open_prefs(),
         }
     }
@@ -2595,8 +3731,17 @@ impl App {
         let at = self.prefs_room().0;
         let Some(p) = &mut self.pop else { return };
         match k {
-            0 => { self.pop = None; self.sync_dock(); }
-            1 => { p.minimize(); self.dock.dirty = true; }
+            0 => {
+                if let Some(p) = self.pop.take() {
+                    let h = p.surf.hwnd.0 as isize;
+                    self.mru.retain(|x| *x != h);
+                }
+                self.sync_dock();
+                crate::store::clear_ask(None);
+                // 设置窗口不走 close_pop，交换链释放后也要安排一次空闲整理。
+                self.timer(T_TRIM, 5000);
+            }
+            1 => { crate::store::clear_ask(None); p.minimize(); self.dock.dirty = true; }
             _ => {
                 p.zoom ^= true;
                 if p.zoom { p.back = p.at; p.at = At::Free(at.0, at.1); } else { p.at = p.back; }
@@ -2604,52 +3749,136 @@ impl App {
             }
         }
     }
-    /// 文字输入结束，保存并让插件用上新值
-    pub fn commit(&mut self) {
-        let Some(p) = self.prefs_mut() else { return };
-        let Some(k) = p.focus.take() else { return };
-        unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
+    /// 文字输入结束，保存并让插件用上新值。返回 false 表示没存上：草稿仍归原来的输入框，
+    /// 调用方不能继续切字段、切页，否则草稿里的密码会漏进别的输入框
+    pub fn commit(&mut self) -> bool {
+        let Some(p) = self.prefs_mut() else { return true };
+        let Some(k) = p.focus.take() else { return true };
+        let hwnd = p.surf.hwnd;
+        let draft = p.draft.take();
+        p.cursor = input::Cursor::default();
+        unsafe { let _ = ImmAssociateContextEx(hwnd, Default::default(), 0); }
+        if let Some((id, field)) = cal_target(&k) {
+            let src = crate::caldav::sources().into_iter().find(|s| s.id == id);
+            let mut changed = false;
+            if field == "pass" {
+                let pass = draft.unwrap_or_default();
+                if pass.is_empty() || pass == cal_value(id, "pass") { self.draw_prefs_now(); return true; }
+                let account = src.as_ref().map(|s| s.account.as_str()).unwrap_or("");
+                let (name, url) = (src.as_ref().map(|s| s.name.as_str()).unwrap_or(""), src.as_ref().map(|s| s.url.as_str()).unwrap_or(""));
+                match crate::caldav::save_source(id, name, url, account, &pass) {
+                    Ok(()) => changed = true,
+                    Err(e) => {
+                        // 保存失败：草稿和焦点都留着让用户重试，并告诉用户为什么没存上
+                        crate::caldav::report_error(id, format!("保存失败：{e}"));
+                        crate::config::log(&format!("日历：保存密码失败 {e}"));
+                        return self.commit_failed(&k, Some(pass));
+                    }
+                }
+            } else if let (Some(mut s), Some(v)) = (src, draft) {
+                if v == cal_value(id, field) { self.draw_prefs_now(); return true; }
+                match field {
+                    "name" => s.name = v.trim().into(),
+                    "url" => s.url = v.trim().into(),
+                    "account" => s.account = v.trim().into(),
+                    _ => {}
+                }
+                // 地址或账户变了，保存后立刻同步，不用再找同步按钮；只改名时刷新本地标签即可
+                changed = matches!(field, "url" | "account");
+                if field == "name" && !changed { crate::caldav::refresh(self.ctl.0 as isize); }
+                if let Err(e) = crate::caldav::save_source(id, &s.name, &s.url, &s.account, "") {
+                    crate::caldav::report_error(id, format!("保存失败：{e}"));
+                    crate::config::log(&format!("日历：保存来源失败 {e}"));
+                    return self.commit_failed(&k, Some(v));
+                }
+            }
+            crate::caldav::report_error(id, String::new());
+            if changed {
+                crate::caldav::refresh(self.ctl.0 as isize);
+                crate::caldav::sync(self.ctl.0 as isize);
+            }
+            self.draw_prefs_now();
+            return true;
+        }
         // 搜索不改设置，只收起光标
-        if k == FIND || k == feedback::FOCUS { return self.draw_prefs_now(); }
-        if let (Some(id), Some(v)) = (p.page.clone(), p.draft.take()) {
-            self.cfg.put(&id, &k, v);
+        if k == FIND || k == feedback::FOCUS { self.draw_prefs_now(); return true; }
+        if crate::dav::mine(&k) { crate::dav::save(); self.draw_prefs_now(); return true; }
+        if let (Some(id), Some(v)) = (self.prefs_mut().and_then(|p| p.page.clone()), draft) {
+            if self.plugin_text_visible(&id, &k) {
+                self.cfg.put(&id, &k, v);
+                self.sanitize_prefs_plugin_edit();
+            } else {
+                self.draw_prefs_now();
+                return true;
+            }
         }
         let c = self.cfg.clone();
         self.apply(&c);
+        true
     }
-    /// 编辑当前文本框
-    pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
+    /// 日历字段保存失败：把草稿和焦点还给原来的输入框，返回 false 阻止调用方继续操作
+    fn commit_failed(&mut self, k: &str, draft: Option<String>) -> bool {
+        if let Some(p) = self.prefs_mut() {
+            p.draft = draft;
+            p.focus = Some(k.to_string());
+        }
+        self.draw_prefs_now();
+        false
+    }    /// 编辑当前文本框
+    pub fn edit(&mut self, action: input::Edit) {
         let Some(p) = self.prefs_mut() else { return };
+        let reading = matches!(action, input::Edit::Copy | input::Edit::SelectAll);
+        if let Some((id, field)) = p.focus.as_deref().and_then(cal_target) {
+            let mut v = p.draft.clone().unwrap_or_else(|| cal_value(id, field));
+            let limit = if field == "url" { 2048 } else { 300 };
+            // 密码框走 secret：划线选区照常，复制、剪切和撤销都不碰明文
+            p.cursor.apply(&mut v, action, limit, field == "pass");
+            if !reading { p.draft = Some(v.chars().filter(|c| !c.is_control()).take(limit).collect()); }
+            return self.draw_prefs_now();
+        }
         if p.focus.as_deref() == Some(FIND) {
-            f(&mut p.find);
+            p.cursor.edit(&mut p.find, action, 40);
+            if reading { return self.draw_pop(); }
             p.find = p.find.chars().filter(|c| !c.is_control()).take(40).collect();
             (p.finding, p.scroll, p.sel) = (true, 0.0, 0);
-            self.glide.wheel.set(None);
+            self.glide.cancel_wheel();
             self.look();
             return self.draw_pop();
         }
         if p.focus.as_deref() == Some(feedback::FOCUS) {
             let mut d = feedback::DRAFT.lock().unwrap();
-            f(&mut d.text);
+            p.cursor.edit(&mut d.text, action, feedback::MOST);
             d.text = d.text.chars().filter(|c| *c == '\n' || !c.is_control()).take(feedback::MOST).collect();
-            d.said = "";
+            if !reading { d.said = ""; }
             drop(d);
+            return self.draw_pop();
+        }
+        if let Some(k) = p.focus.as_deref().filter(|k| crate::dav::mine(k)) {
+            crate::dav::edit(k, |v| p.cursor.apply(v, action, 300, k == crate::dav::PASS));
             return self.draw_pop();
         }
         let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
         // 搜索词不存进配置
         if id == crate::store::PAGE && k == "find" {
-            f(&mut p.query);
+            p.cursor.edit(&mut p.query, action, 40);
+            if reading { return self.draw_pop(); }
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
-            self.glide.wheel.set(None);
+            crate::store::clear_ask(None);
+            self.glide.cancel_wheel();
             return self.draw_pop();
         }
-        let mut v = p.draft.take().unwrap_or_else(|| {
+        if !self.plugin_text_visible(&id, &k) {
+            self.sanitize_prefs_plugin_edit();
+            return self.draw_pop();
+        }
+        let Some(p) = self.prefs_mut() else { return };
+        let mut v = p.draft.clone().unwrap_or_else(|| {
             self.cfg.val(&id, &k).or_else(|| self.plugins.list.iter().find(|x| x.id == id)
                 .and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.as_str())).unwrap_or_default().into()
         });
-        f(&mut v);
+        if let Some(p) = self.prefs_mut() { p.cursor.edit(&mut v, action, 300); }
+        if reading { return self.draw_pop(); }
         let v = v.chars().filter(|c| !c.is_control()).take(300).collect();
         if id == crate::store::PAGE { self.cfg.put(&id, &k, v); }
         else if let Some(p) = self.prefs_mut() { p.draft = Some(v); }
@@ -2665,14 +3894,20 @@ impl App {
     pub fn plug_slid(&mut self, k: &str) {
         let Some(p) = self.prefs_mut() else { return };
         let (Some(id), Some(n)) = (p.page.clone(), p.slid.take()) else { return };
+        if !self.plugin_slider_visible(&id, k) {
+            self.sanitize_prefs_plugin_edit();
+            return;
+        }
         let old = self.cfg.clone();
         self.cfg.put(&id, k, n.to_string());
+        self.sanitize_prefs_plugin_edit();
         self.apply(&old);
     }
 
     // ---------- 修改 ----------
 
     pub fn flip(&mut self, k: &str) {
+        if let Some(d) = self.prefs_mut().and_then(|p| p.guide.as_deref_mut()) { d.follow_live(k); }
         let old = self.cfg.clone();
         match k {
             "dnd" => { self.cfg.dnd ^= true; self.isle_dnd(); }
@@ -2686,16 +3921,64 @@ impl App {
     }
 
     pub fn setting(&mut self, a: Act) {
-        self.glide.wheel.set(None);
+        self.glide.cancel_wheel();
+        if let Act::Guide(action) = a { return self.guide_action(action); }
+        if matches!(a, Act::Tab(_) | Act::PlugPage(_) | Act::PlugFocus(_)) {
+            if let Some(g) = self.prefs_mut().and_then(|p| p.guide.as_deref_mut()) { g.paused = true; }
+        }
         let old = self.cfg.clone();
         let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {
             Act::Win(k) => return self.win(k),
+            Act::CalSource(op, id) => {
+                match op {
+                    3 | 4 => {
+                        let id = crate::caldav::add_source(if op == 3 { 0 } else { 1 });
+                        if let Some(p) = self.prefs_mut() { p.cal_src = id; p.scroll = 0.0; p.focus = None; p.draft = None; p.cal_auth = false; }
+                        self.calendar_timer();
+                    }
+                    5 => {
+                        let now = crate::caldav::sources().iter().find(|s| s.id == id).is_some_and(|s| s.enabled);
+                        if let Err(e) = crate::caldav::set_enabled(&id, !now) {
+                            crate::caldav::report_error(&id, format!("保存失败：{e}"));
+                            crate::config::log(&format!("日历：切换来源失败 {e}"));
+                        } else {
+                            crate::caldav::report_error(&id, String::new());
+                            crate::caldav::refresh(self.ctl.0 as isize); self.calendar_timer(); crate::caldav::sync(self.ctl.0 as isize);
+                        }
+                    }
+                    1 => { crate::caldav::sync(self.ctl.0 as isize); }
+                    2 => {
+                        if let Err(e) = crate::caldav::remove_source(&id) {
+                            crate::caldav::report_error(&id, format!("删除失败：{e}"));
+                            crate::config::log(&format!("日历：删除来源失败 {e}"));
+                            return self.draw_prefs_now();
+                        }
+                        crate::caldav::refresh(self.ctl.0 as isize);
+                        if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.cal_auth = false; p.scroll = 0.0; }
+                        self.calendar_timer();
+                        crate::caldav::sync(self.ctl.0 as isize);
+                    }
+                    6 => { if let Some(p) = self.prefs_mut() { p.cal_src = id; p.draft = None; p.focus = None; p.cal_auth = false; p.scroll = 0.0; } }
+                    7 => { if let Some(p) = self.prefs_mut() { p.cal_src.clear(); p.draft = None; p.focus = None; p.cal_auth = false; p.scroll = 0.0; } }
+                    9 => {
+                        // 订阅需要认证时，在详情页展开账户和密码两个输入框
+                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.cal_auth = true; }
+                    }
+                    0 => {
+                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; }
+                        crate::caldav::sync(self.ctl.0 as isize);
+                    }
+                    _ => {}
+                }
+                return self.draw_prefs_now();
+            }            Act::ResetOption(k) => onboarding::reset(&mut self.cfg.o, k),
             Act::Tab(i) => {
+                if !self.commit() { return self.draw_pop(); }
                 let (i, sec) = ((i % 100).min(TABS.len() - 1), i / 100);
                 if i == PLUG {
+                    if !self.load_prefs_plugins() { return self.draw_pop(); }
                     crate::store::scan(self.ctl.0 as isize);
-                    self.load_prefs_plugins();
                     // 更新按钮就在这一页，清单不能太旧；关了检查更新的不联网
                     if self.cfg.update { self.store_list(false, 600); }
                     if self.store_tally() && crate::store::owed() { crate::store::count(""); }
@@ -2703,6 +3986,9 @@ impl App {
                 // 换到别的页：小节的滑块直接就位，不从上次停的地方滑过来
                 if self.prefs_mut().is_some_and(|p| p.tab != i) { self.glide.forget(&format!("#{i}")); }
                 if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (i, sec, 0.0, None); p.unfind(); }
+                crate::store::clear_ask(None);
+                self.cancel_menu_sub();
+                self.sub = None;
                 self.people_seen();
                 return self.draw_pop();
             }
@@ -2710,15 +3996,48 @@ impl App {
             Act::FindClear => { if let Some(p) = self.prefs_mut() { p.unfind(); p.scroll = 0.0; } return self.draw_pop(); }
             Act::Jump(i) => return self.jump(i),
             Act::PlugPage(id) => {
+                if !self.load_prefs_plugins() { return self.draw_pop(); }
+                let prev = self.prefs_mut().and_then(|p| p.page.clone());
+                let to_detail = crate::store::detail_id(&id);
+                let from_store = prev.as_deref() == Some(crate::store::PAGE);
+                let from_detail = prev.as_deref().and_then(crate::store::detail_id).is_some();
+                // 离开商店、返回商店列表或切换至其他插件详情时清理待确认态；从商店列表或同一插件设置页进入其商店详情时保留
+                let keep_id = if from_store || prev.as_deref() == to_detail { to_detail } else { None };
+                crate::store::clear_ask(keep_id);
+                let keeping_ask = keep_id.is_some_and(crate::store::has_ask_for);
+                self.cancel_menu_sub();
+                self.sub = None;
+                if !id.is_empty() && !id.starts_with(':') {
+                    self.plugins.live.event(&id, "metrics", "{}");
+                }
                 crate::store::scan(self.ctl.0 as isize);
-                if id == crate::store::PAGE { self.store_list(false, 5); }
-                self.load_prefs_plugins();
-                if self.plugins.list.iter().any(|p| p.id == id && p.nic.is_some()) { sys::nics_async(self.ctl); }
-                if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id).filter(|s| !s.is_empty())); p.query.clear(); p.unfind(); }
+                if crate::store::in_store(Some(&id)) && !from_store && !from_detail && !keeping_ask { self.store_list(false, 5); }
+                if !id.is_empty() && !id.starts_with(':') && self.plugins.list.iter().any(|p| p.id == id && p.nic.is_some()) { sys::nics_async(self.ctl); }
+                if let Some(p) = self.prefs_mut() {
+                    let keep_store_state = (from_store && to_detail.is_some()) || (from_detail && id == crate::store::PAGE);
+                    let next_scroll = if from_store && to_detail.is_some() {
+                        p.store_scroll = p.scroll;
+                        0.0
+                    } else if from_detail && id == crate::store::PAGE {
+                        p.store_scroll
+                    } else {
+                        p.store_scroll = 0.0;
+                        0.0
+                    };
+                    (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, next_scroll, Some(id).filter(|s| !s.is_empty()));
+                    if !keep_store_state { p.query.clear(); }
+                    p.unfind();
+                }
                 return self.draw_pop();
             }
             Act::PlugFocus(k) => {
-                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) { self.commit(); }
+                // 上一个框保存失败时草稿还归它：不能切走，否则密码会漏进新字段
+                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) && !self.commit() { return self.draw_pop(); }
+                let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
+                if !self.plug_focus_allowed(&page, &k) {
+                    self.sanitize_prefs_plugin_edit();
+                    return self.draw_prefs_now();
+                }
                 if let Some(p) = self.prefs_mut() {
                     if k == FIND { (p.finding, p.sel) = (true, 0); if !p.find.is_empty() { p.scroll = 0.0; } }
                     p.focus = Some(k);
@@ -2727,37 +4046,58 @@ impl App {
                 return self.draw_pop();
             }
             Act::PlugSet(k, v) => {
+                let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
+                let Some((sec, canon)) = self.resolve_plug_set(&page, &k, &v) else {
+                    self.sanitize_prefs_plugin_edit();
+                    return self.draw_prefs_now();
+                };
                 if let Some(p) = self.prefs_mut() {
                     if p.focus.as_deref() == Some(k.as_str()) {
                         p.focus = None;
+                        p.cursor = input::Cursor::default();
                         p.draft = None;
                         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
                     }
                 }
-                self.cfg.put(&page, &k, v);
+                self.cfg.put(&sec, &k, canon);
+                self.sanitize_prefs_plugin_edit();
             }
             Act::PlugReset => {
                 self.plugins.reset_sets(&page);
                 self.cfg.sets.retain(|s| s.0 != page);
+                self.sanitize_prefs_plugin_edit();
             }
             Act::Reload => return self.reload(),
             Act::PlugReload => { self.plug_reload(true); return self.draw_pop(); }
-            Act::StoreTab(i) => { if let Some(p) = self.prefs_mut() { (p.shop, p.scroll) = (i, 0.0); } return self.draw_pop(); }
+            Act::StoreTab(i) => { crate::store::clear_ask(None); if let Some(p) = self.prefs_mut() { (p.shop, p.scroll) = (i, 0.0); } return self.draw_pop(); }
             Act::PlugKind(k) => { if let Some(p) = self.prefs_mut() { (p.plug, p.scroll) = (k, 0.0); } return self.draw_pop(); }
-            Act::StoreClear => { if let Some(p) = self.prefs_mut() { p.query.clear(); p.scroll = 0.0; } return self.draw_pop(); }
-            Act::StoreList => { self.store_list(true, 0); return self.draw_pop(); }
+            Act::StoreClear => { crate::store::clear_ask(None); if let Some(p) = self.prefs_mut() { p.query.clear(); p.scroll = 0.0; } return self.draw_pop(); }
+            Act::StoreList => { crate::store::clear_ask(None); self.store_list(true, 0); return self.draw_pop(); }
             Act::StoreGet(id) => {
                 let own = self.cfg.val(crate::store::PAGE, "url").unwrap_or("").to_string();
                 crate::store::install(self.ctl.0 as isize, &id, self.store_src(), &own, self.store_tally());
                 return self.draw_pop();
             }
+            Act::PlugOld(k) => { crate::catalog::olds::act(self.ctl.0 as isize, k); return self.draw_pop(); }
             // 设置值留着，重新装回来还能用
             Act::PlugDrop(id) => {
                 if !crate::store::remove(&id) { return; }
-                self.cfg.plugins.retain(|p| *p != id);
-                self.cfg.forget(&id);
-                if let Some(p) = self.prefs_mut() { (p.scroll, p.page) = (0.0, None); }
+                for p in &self.plugins.list {
+                    if p.id==id || p.dir==plugin::user_dir().join(&id) {
+                        self.cfg.plugins.retain(|other|other!=&p.id);
+                        self.cfg.forget(&p.id);
+                    }
+                }
+                if let Some(p) = self.prefs_mut() {
+                    if !p.page.as_deref().is_some_and(|s| crate::store::detail_id(s).is_some()) {
+                        (p.scroll, p.page) = (0.0, None);
+                    }
+                }
                 self.plug_reload(false);
+            }
+            Act::Pick("slot_screen", i) => {
+                if i == 0 { self.cfg.slot_screen.clear(); }
+                else if let Some(s) = crate::view::displays().get(i as usize - 1) { self.cfg.slot_screen = s.id.clone(); }
             }
             Act::Pick(k, i) => {
                 if k == "palette" { self.cfg.set_pal(i); } else if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
@@ -2772,7 +4112,19 @@ impl App {
                     for v in &mut self.rest { if let Some(p) = v.pop.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
                 }
                 if k == "apps_style" && i > 0 { self.cfg.apps_alpha = b(i - 1); }
+                if k == "switcher_style" && i > 0 { self.cfg.switcher_alpha = b(i - 1); }
                 if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
+            }
+            Act::SwitcherKey(on) => {
+                if self.cfg.alt_tab == on { return; }
+                self.cfg.alt_tab = on;
+            }
+            Act::SwitchReset => {
+                let d = Opts::default();
+                self.cfg.switcher_w = d.switcher_w;
+                self.cfg.switcher_cols = d.switcher_cols;
+                self.cfg.switcher_rows = d.switcher_rows;
+                self.cfg.switcher_gap = d.switcher_gap;
             }
             Act::Ctl(i) => self.cfg.ctl_flip(i),
             Act::CtlMove(i, d) => self.cfg.ctl_shift(i, d),
@@ -2792,6 +4144,7 @@ impl App {
                 if self.undo.is_none() { self.undo = Some(old.clone()); }
                 self.cfg = Config::parse(&s);
                 // 显示器的安排跟着电脑走，不跟方案走
+                self.cfg.slot_screen = old.slot_screen.clone();
                 (self.cfg.screens, self.cfg.home) = (old.screens.clone(), old.home.clone());
                 // 语言也不跟方案走
                 self.cfg.lang = old.lang;
@@ -2824,8 +4177,8 @@ impl App {
             Act::IsleAllow(id) => { let on = self.cfg.val(&id, plugin::ISLE_ON) != Some("0"); self.cfg.put(&id, plugin::ISLE_ON, if on { "0" } else { "1" }.into()); }
             Act::IsleHush(job, app, name) => {
                 let k = if job { plugin::ISLE_NOJOB } else { plugin::ISLE_NOPLAY };
-                let v = crate::island::hush_flip(self.cfg.val(plugin::ISLE, k).unwrap_or(""), &app, &name);
-                self.cfg.put(plugin::ISLE, k, v);
+                let v = crate::island::hush_flip(self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or(""), &app, &name);
+                self.cfg.put(plugin::ISLE_PREFS, k, v);
                 self.apply(&old);
                 return self.home(|a| { a.isle_progress(); a.island_update(); a.anim(); });
             }
@@ -2834,7 +4187,7 @@ impl App {
                 let Some(a) = v.iter().position(|x| *x == id) else { return };
                 let Some(b) = a.checked_add_signed(d as isize).filter(|b| *b < v.len()) else { return };
                 v.swap(a, b);
-                self.cfg.put(plugin::ISLE, plugin::ISLE_ORDER, v.join(","));
+                self.cfg.put(plugin::ISLE_PREFS, plugin::ISLE_ORDER, v.join(","));
             }
             Act::Plug(id) => {
                 // 被撤销的可以停用，不能再启用
@@ -2843,11 +4196,47 @@ impl App {
                 // 与列表里没记过的排法一致
                 all.sort();
                 self.cfg.plug_flip(&id, &all);
+                if self.cfg.plugins.contains(&id) && self.plugins.list.iter().any(|p| p.id == id && p.is_provider() && !p.too_new()) {
+                    self.cfg.put(plugin::ISLE_PREFS, plugin::PROVIDER, id);
+                }
             }
             _ => return,
         }
         self.apply(&old);
     }
+}
+
+fn validate_plug_text_visible(plugins: &[plugin::Plugin], cfg: &Config, id: &str, store_src: usize, k: &str) -> bool {
+    if id == crate::store::PAGE { return k == "url" && store_src == 5; }
+    plugins.iter().find(|x| x.id == id)
+        .and_then(|x| x.fields.iter().find(|f| f.key == k && f.ctl == Ctl::Text).map(|f| x.field_shown(f, |pk| cfg.val(&x.id, pk))))
+        .unwrap_or(false)
+}
+fn validate_plug_focus(plugins: &[plugin::Plugin], cfg: &Config, page: &str, store_src: usize, k: &str) -> bool {
+    if k == FIND || k == feedback::FOCUS || crate::dav::mine(k) || cal_target(k).is_some() { return true; }
+    if page == crate::store::PAGE { return k == "find" || (k == "url" && store_src == 5); }
+    if page.is_empty() || page.starts_with(':') { return false; }
+    validate_plug_text_visible(plugins, cfg, page, store_src, k)
+}
+fn validate_plug_set(plugins: &[plugin::Plugin], cfg: &Config, page: &str, k: &str, v: &str) -> Option<(String, String)> {
+    if matches!(k, plugin::ISLE_SMART | plugin::ISLE_VIDEO | plugin::PROVIDER) {
+        return Some((plugin::ISLE_PREFS.into(), v.into()));
+    }
+    if page == crate::store::PAGE {
+        return matches!(k, "source" | "sort" | "count").then(|| (page.into(), v.into()));
+    }
+    if page.is_empty() || page.starts_with(':') { return None; }
+    let x = plugins.iter().find(|x| x.id == page)?;
+    if k == plugin::NIC && x.nic.is_some() { return Some((page.into(), v.into())); }
+    if matches!(k, ":bar" | ":dock") && x.ext.dock.is_some() && x.place == plugin::Place::Bar {
+        return Some((page.into(), v.into()));
+    }
+    let f = x.fields.iter().find(|f| f.key == k)?;
+    if matches!(f.ctl, Ctl::Slider { .. }) { return None; }
+    if f.ctl == Ctl::Text && !x.field_opts.get(k).is_some_and(|o| !o.is_empty()) { return None; }
+    if !x.field_shown(f, |pk| cfg.val(&x.id, pk)) { return None; }
+    let canon = f.check(v)?;
+    Some((page.into(), canon))
 }
 
 #[cfg(test)]
@@ -2979,5 +4368,86 @@ mod tests {
         (c.radius, c.bar_gap, c.bar_radius) = (0.44, 7.0, 13.0);
         LAYOUTS[1].put(&mut c);
         assert_eq!((c.radius, c.bar_gap, c.bar_radius), (0.44, 7.0, 13.0));
+    }
+
+    /// 日历字段的键能认出是哪个来源、哪一项；别的设置不会认错
+    #[test]
+    fn cal_field_keys() {
+        let k = cal_key("abc123", "url");
+        assert_eq!(cal_target(&k), Some(("abc123", "url")));
+        assert_eq!(cal_target(&cal_key("a:b", "pass")), Some(("a:b", "pass")));
+        assert_eq!(cal_target("volume"), None);
+        assert_eq!(cal_target("cal:abc:other"), None);
+        assert_eq!(cal_target("cal::name"), Some(("", "name")));
+    }
+
+    #[test]
+    fn plug_set_and_focus_reject_hidden_fields() {
+        let mut p = plugin::Plugin::parse_in("zh", "demo", std::path::PathBuf::new(), "\
+set=parent | 父项 | text on
+set=child | 子项 | switch 0
+set=subtext | 子文本 | text hi
+set=combo | 下拉 | text a
+when=child,subtext,combo:parent=on
+".into(), &[]);
+        p.field_opts.insert("combo".into(), vec![("A".into(), "a".into()), ("B".into(), "b".into())]);
+        let list = [p];
+        let mut cfg = Config::default();
+
+        // 父项默认为 on：子开关、子文本与下拉均允许写入/聚焦，纯文本拒绝直接 PlugSet
+        assert_eq!(validate_plug_set(&list, &cfg, "demo", "child", "1"), Some(("demo".into(), "1".into())));
+        assert_eq!(validate_plug_set(&list, &cfg, "demo", "combo", "b"), Some(("demo".into(), "b".into())));
+        assert_eq!(validate_plug_set(&list, &cfg, "demo", "subtext", "x"), None);
+        assert!(validate_plug_focus(&list, &cfg, "demo", 0, "subtext"));
+
+        // 编辑父文本框并提交为 off：此前缓存的子开关点击动作、子文本聚焦与打开的下拉菜单写入全部被拒
+        cfg.put("demo", "parent", "off".into());
+        assert_eq!(validate_plug_set(&list, &cfg, "demo", "child", "1"), None);
+        assert_eq!(validate_plug_set(&list, &cfg, "demo", "combo", "b"), None);
+        assert!(!validate_plug_focus(&list, &cfg, "demo", 0, "subtext"));
+        assert!(!validate_plug_focus(&list, &cfg, "demo", 0, "combo"));
+
+        // 内建配置键（商店、共享灵动岛、搜索框、日历源）不受动态插件字段门禁误拦截
+        assert_eq!(validate_plug_set(&list, &cfg, crate::store::PAGE, "sort", "hot"), Some((crate::store::PAGE.into(), "hot".into())));
+        assert_eq!(validate_plug_set(&list, &cfg, "demo", plugin::ISLE_SMART, "0"), Some((plugin::ISLE_PREFS.into(), "0".into())));
+        assert!(validate_plug_focus(&list, &cfg, "demo", 0, FIND));
+        assert!(validate_plug_focus(&list, &cfg, "", 0, &cal_key("abc", "url")));
+        assert!(validate_plug_focus(&list, &cfg, crate::store::PAGE, 5, "url"));
+        assert!(!validate_plug_focus(&list, &cfg, crate::store::PAGE, 0, "url"));
+    }
+
+    #[test]
+    fn versions_match_for_news_is_strict() {
+        use crate::store::Have;
+        // 即使磁盘状态已是 Have::Same，只要内存中本地版本滞后于商店版本，严禁跨源混用更新说明
+        assert!(!versions_match_for_news("1.0.0", "2.0.0", Have::Same));
+        assert!(!versions_match_for_news("2.0.0", "1.0.0", Have::Same));
+        assert!(!versions_match_for_news("1.2.4", "", Have::Same));
+        assert!(!versions_match_for_news("", "1.2.5", Have::Same));
+        assert!(versions_match_for_news("1.2.5", "1.2.5", Have::Same));
+        assert!(versions_match_for_news("1.2.5", "1.2.5", Have::Edited));
+        assert!(versions_match_for_news("", "", Have::Same));
+        assert!(!versions_match_for_news("", "", Have::Differs));
+        // 超过 24 字符展示截断上限或超过 64 字符的非数字构建版本也不产生碰撞
+        let k1 = plugin::ver_key("1.2.3+build.20261229.1234");
+        let k2 = plugin::ver_key("1.2.3+build.20261229.1235");
+        assert_eq!(plugin::ver("1.2.3+build.20261229.1234"), plugin::ver("1.2.3+build.20261229.1235"));
+        assert!(!versions_match_for_news(&k1, &k2, Have::Same));
+        assert!(versions_match_for_news(&k1, &k1, Have::Same));
+        let long_a = format!("1.0.0+{}", "a".repeat(80));
+        let long_b = format!("1.0.0+{}b", "a".repeat(79));
+        assert_ne!(plugin::ver_key(&long_a), plugin::ver_key(&long_b));
+        assert!(!versions_match_for_news(&plugin::ver_key(&long_a), &plugin::ver_key(&long_b), Have::Same));
+        // 下划线等非字母数字字符不被删除合并，且原文键与摘要键带不同前缀互不冲突
+        assert_ne!(plugin::ver_key("1.2.3+build.20261229.1234_a"), plugin::ver_key("1.2.3+build.20261229.1234a"));
+        let hashed = plugin::ver_key(&long_a);
+        assert!(hashed.starts_with("h:"));
+        assert_ne!(hashed, plugin::ver_key(&hashed[2..]));
+        // 更新卡片目标版本文案：商店版本缺失时不回退本地版本；本地版本为空时展示商店目标版本
+        assert_eq!(update_ver_label(true, "1.2.3", ""), "");
+        assert_eq!(update_ver_label(true, "", "1.2.5"), "1.2.5");
+        assert_eq!(update_ver_label(true, "1.2.4", "1.2.5"), "1.2.4 → 1.2.5");
+        assert_eq!(update_ver_label(true, "1.2.5", "1.2.5"), "1.2.5");
+        assert_eq!(update_ver_label(false, "1.2.4", "1.2.5"), "");
     }
 }

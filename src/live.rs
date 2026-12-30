@@ -4,9 +4,9 @@
 use crate::panel::{self, El};
 use crate::plugin::Line;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Data::Json::*;
@@ -19,12 +19,120 @@ const LINE: u64 = 1 << 20;
 const TRIES: usize = 3;
 /// 没处理的消息最多攒多少条，疯狂输出的插件不会占满内存
 pub(crate) const QUEUE: usize = 256;
+/// 发给子进程、还没写进管道的消息最多攒多少条、多少字节。只留最新的那些不会越攒越多，能攒满说明子进程早就不动了
+const LINES: usize = 2048;
+const BYTES: usize = 8 << 20;
+
+/// 从一段以 JSON 字符串开头的文字里取出这个字符串（原样，连引号），和后面剩下的
+fn quoted(s: &str) -> Option<(&str, &str)> {
+    let mut skip = !s.starts_with('"');
+    if skip { return None; }
+    for (i, b) in s.bytes().enumerate().skip(1) {
+        if std::mem::take(&mut skip) { continue; }
+        match b { b'\\' => skip = true, b'"' => return Some(s.split_at(i + 1)), _ => {} }
+    }
+    None
+}
+/// 一行消息是给哪个插件的；后来的能盖掉前面的，再给出「哪一种」。只认 Link 自己写出来的格式，认不出就当作不能丢。
+/// 能盖掉的都是「现在是什么样」：布局、窗口、媒体、主题、全部设置、输入框和搜索词、鼠标在哪。点击、滚轮、进出、开关面板一条都不能少
+fn sort(l: &str) -> (&str, Option<String>) {
+    let Some((id, rest)) = l.split_once(",\"id\":").and_then(|(_, r)| quoted(r)) else { return ("", None) };
+    let key = || {
+        let (name, data) = quoted(rest.strip_prefix(",\"name\":")?)?;
+        // 名字里的引号都转义过，不会和后面的字段混起来
+        let which = match name.trim_matches('"') {
+            "volume" | "power" | "notifications" | "desktop" | "network" | "outputs" | "islandState" | "space" | "theme" | "media" | "window" | "set" | "search" => "",
+            "input" => data.split_once(",\"text\":")?.0,
+            "layer" => {
+                let (layer, what) = data.split_once(",\"type\":")?;
+                if !["\"move\"", "\"near\"", "\"far\""].contains(&quoted(what)?.0) { return None; }
+                return Some(format!("{name}{layer}{}", what.starts_with("\"move")));
+            }
+            _ => return None,
+        };
+        Some(format!("{name}{which}"))
+    };
+    (id, l.starts_with("{\"t\":\"event\"").then(key).flatten())
+}
+
+struct Row { id: String, key: Option<String>, text: String }
+#[derive(Default)]
+struct Rows { v: VecDeque<Row>, bytes: usize, shut: bool }
+/// 一条管道一头的队列，条数和字节都有上限。主程序写、子进程读各用一个
+pub(crate) struct Feed { q: Mutex<Rows>, bell: Condvar, lines: usize, bytes: usize }
+#[derive(Debug, PartialEq)]
+pub(crate) enum Fed { New, /** 盖掉了还没处理的旧的 */ Over, /** 放不下 */ Full, /** 已经关了 */ Shut }
+impl Feed {
+    pub(crate) fn new(lines: usize, bytes: usize) -> Feed { Feed { q: Default::default(), bell: Condvar::new(), lines, bytes } }
+    fn put(&self, q: &mut Rows, text: &str) -> Fed {
+        if q.shut { return Fed::Shut; }
+        let (id, key) = sort(text);
+        // 越过点击、重新载入这些去改前面的，先后就乱了
+        if let Some(old) = key.as_ref().and_then(|_| q.v.iter_mut().rev().filter(|r| r.id == id).take_while(|r| r.key.is_some()).find(|r| r.key == key)) {
+            q.bytes = q.bytes - old.text.len() + text.len();
+            old.text = text.into();
+            return Fed::Over;
+        }
+        // 空着的时候再长也收，不然它永远过不去
+        if !q.v.is_empty() && (q.v.len() >= self.lines || q.bytes + text.len() > self.bytes) { return Fed::Full; }
+        q.bytes += text.len();
+        q.v.push_back(Row { id: id.into(), key, text: text.into() });
+        self.bell.notify_all();
+        Fed::New
+    }
+    /// 不等：放不下就说放不下
+    pub(crate) fn send(&self, text: &str) -> Fed { self.put(&mut self.q.lock().unwrap(), text) }
+    /// 放不下就等到有空位
+    pub(crate) fn wait(&self, text: &str) -> Fed {
+        let mut q = self.q.lock().unwrap();
+        loop {
+            match self.put(&mut q, text) { Fed::Full => q = self.bell.wait(q).unwrap(), r => return r }
+        }
+    }
+    pub(crate) fn next(&self) -> Option<String> {
+        let mut q = self.q.lock().unwrap();
+        let r = q.v.pop_front()?;
+        q.bytes -= r.text.len();
+        self.bell.notify_all();
+        Some(r.text)
+    }
+    /// 等下一条；关了而且取完了才是空
+    fn pull(&self) -> Option<String> {
+        loop {
+            if let Some(s) = self.next() { return Some(s); }
+            let q = self.q.lock().unwrap();
+            if !q.v.is_empty() { continue; }
+            if q.shut { return None; }
+            drop(self.bell.wait(q));
+        }
+    }
+    /// 不再收新的；drop 为真时没处理的也不要了
+    fn shut(&self, drop: bool) {
+        let mut q = self.q.lock().unwrap();
+        q.shut = true;
+        if drop { (q.v, q.bytes) = Default::default(); }
+        self.bell.notify_all();
+    }
+}
+/// 发送端：没了就把剩下的写完、关掉管道，子进程随之退出
+struct Wire { feed: Arc<Feed>, child: Arc<Mutex<Child>> }
+impl Drop for Wire { fn drop(&mut self) { self.feed.shut(false); } }
 
 /// 只有写了的部分才变
 #[derive(Debug, Default, PartialEq)]
-pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
+pub struct Out { pub revision: Option<u32>, pub patch:std::collections::BTreeMap<usize,El>, pub extra: Option<serde_json::Value>, pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
+impl Out {
+    pub fn only_island_frame(&self) -> bool {
+        let Some(extra) = self.extra.as_ref().and_then(|v| v.as_object()) else { return false };
+        self.patch.is_empty() && self.bar.is_none() && self.sub.is_none() && self.menu.is_none()
+            && self.ui.is_none() && self.isle.is_none() && self.ctl.is_none()
+            && extra.contains_key("frame") && extra.iter().all(|(k, v)| {
+                k == "frame" || matches!(k.as_str(), "dock" | "commands") && v.as_object().is_some_and(|m| m.is_empty())
+            })
+    }
+}
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
+pub enum What { Rpc(u32,serde_json::Value), Stats(String), Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ Poke(u32, Option<(f32, f32)>, String), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
@@ -37,6 +145,7 @@ struct Inbox {
 impl Inbox {
     fn register(&mut self, id: &str, fields: &[crate::plugin::Field]) -> u32 {
         self.forget(id);
+        self.queue.retain(|(_,m)|m.id!=id || !matches!(m.what,What::Out(..)));
         self.rev = self.rev.wrapping_add(1);
         self.fields.insert(id.into(), (self.rev, fields.to_vec()));
         self.rev
@@ -53,10 +162,12 @@ impl Inbox {
     }
     fn forget(&mut self, id: &str) {
         self.fields.remove(id);
-        self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..) | What::Hints(..)));
+        self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..) | What::Hints(..) | What::Rpc(..)));
     }
     fn receive(&mut self, gen: u32, m: Msg) -> bool {
         match &m.what {
+            What::Out(o) if o.revision.is_some() => if self.fields.get(&m.id).map(|x|x.0)!=o.revision {return false;},
+            What::Rpc(rev,_) => if !self.fields.get(&m.id).is_some_and(|x| x.0==*rev) {return false;},
             What::Set(rev, k, v) => {
                 let Some((current, fields)) = self.fields.get(&m.id) else { return false };
                 // 先校验再合并，否则一个坏值会挤掉前一个合法值。
@@ -107,7 +218,7 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 35] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop", "preview_act", "sel_act", "esc_act"];
+const KEYS: [&str; 36] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop", "preview_act", "sel_act", "esc_act", "indent"];
 /// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
 fn ops(v: &IJsonValue) -> Option<String> {
     let Ok(a) = v.GetArray() else { return text(v) };
@@ -138,17 +249,34 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     for k in KEYS {
         let Some(v) = get(o, k).and_then(|v| if k == "draw" { ops(&v) } else { text(&v) }) else { continue };
         // 开关类的写 false 等于没写
-        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop") && v != "1" { continue; }
+        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop" | "indent") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
     }
     e
 }
+/// 放在哪块屏：见 view::tag；写 null 是主位
+fn screen(o: &JsonObject) -> String { word(o, "screen").chars().take(40).collect() }
 /// 图层：没写的不动，v 是 null 就拿掉
 fn layer(m: &JsonObject) -> crate::layer::Put {
     let name = word(m, "name").chars().take(40).collect();
     let Some(o) = get(m, "v").and_then(|v| v.GetObject().ok()) else { return crate::layer::Put { name, gone: true, ..Default::default() } };
     let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-20000.0, 20000.0));
-    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), gone: false }
+    // 外层 None 是没写，Some(None) 是撤销覆盖，重新跟随主程序。
+    let material = get(&o, "material").and_then(|v| {
+        use crate::config::{FROST, LIQUID, CLEAR, SOLID};
+        if v.ValueType().ok()? == JsonValueType::Null { return Some(None); }
+        Some(match v.GetString().ok()?.to_string().as_str() {
+            "follow" => None, "frost" => Some(FROST), "liquid" => Some(LIQUID),
+            "clear" => Some(CLEAR), "solid" => Some(SOLID), _ => return None,
+        })
+    });
+    let unit = |key: &str| {
+        let v = get(&o, key)?;
+        if v.ValueType().ok()? == JsonValueType::Null { return Some(None); }
+        let n = v.GetNumber().ok()?;
+        n.is_finite().then(|| Some(n.clamp(0.0, 1.0) as f32))
+    };
+    crate::layer::Put { name, material, alpha: unit("alpha"), blur: unit("blur"), x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
 }
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
@@ -158,7 +286,8 @@ fn found(o: &JsonObject) -> Option<crate::seek::Found> {
     Some(crate::seek::Found { text: clean("text", 200), sub: clean("sub", 200), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), copy }).filter(|f| !f.text.is_empty())
 }
 /// 顶栏文字、菜单项
-fn line(o: &JsonObject) -> Line {
+fn line(o: &JsonObject) -> Line { line_in(o, 0) }
+fn line_in(o: &JsonObject, depth: u8) -> Line {
     let clean = |k: &str, n: usize| word(o, k).chars().filter(|c| !c.is_control()).take(n).collect::<String>();
     let value = word(o, "value").parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0) as u8);
     let box_w = get(o, "box").and_then(|v| match v.ValueType().ok()? {
@@ -167,13 +296,26 @@ fn line(o: &JsonObject) -> Line {
         JsonValueType::String => { let s = v.GetString().ok()?.to_string(); Some(if s == "1" || s.eq_ignore_ascii_case("true") { 160.0 } else { s.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(60.0, 320.0)) }) }
         _ => None,
     }).unwrap_or(0.0);
-    Line { text: clean("text", 80), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", refresh: false, box_w }
+    let chk = word(o, "check");
+    let check = chk == "1" || chk.eq_ignore_ascii_case("true");
+    let sub = if depth == 0 {
+        get(o, "items").map(|v| list(&v, crate::plugin::MENU).iter().map(|c| line_in(c, 1)).collect()).unwrap_or_default()
+    } else { vec![] };
+    Line { text: clean("text", 80), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
 pub fn parse(s: &str) -> Option<Msg> {
     let o = JsonObject::Parse(&HSTRING::from(s)).ok()?;
     let short = |k: &str, n: usize| word(&o, k).chars().take(n).collect::<String>();
     let what = match word(&o, "t").as_str() {
         "out" => What::Out(Box::new(Out {
+            revision: word(&o,"rev").parse().ok(),
+            patch: get(&o,"patch").into_iter().flat_map(|v|list(&v,panel::MAX)).filter_map(|item| {
+                let idx=word(&item,"index").parse::<usize>().ok().filter(|i| *i<panel::MAX)?;
+                let row=get(&item,"row")?.GetObject().ok()?;
+                let tag=panel::tag(&word(&row,"tag"))?;
+                Some((idx,el(&row,tag)))
+            }).collect(),
+            extra: get(&o, "extra").and_then(|v| serde_json::from_str(&v.Stringify().ok()?.to_string()).ok()),
             // null 是清空
             bar: get(&o, "bar").map(|v| v.GetObject().map(|o| line(&o)).unwrap_or_default()),
             sub: get(&o, "sub").map(|_| short("sub", 80)),
@@ -182,6 +324,12 @@ pub fn parse(s: &str) -> Option<Msg> {
             isle: get(&o, "island").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
             ctl: get(&o, "control").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
         })),
+        "stats" => What::Stats(short("text",180)),
+        "rpc" => {
+            let body=word(&o,"body");
+            if body.len()>16384 {return None;}
+            What::Rpc(word(&o,"rev").parse().ok()?,serde_json::from_str(&body).ok()?)
+        },
         "notify" => What::Note(short("title", 80), short("sub", 300), crate::plugin::hex(&word(&o, "icon")).unwrap_or(0)),
         "open" => What::Open(short("target", 2000), short("args", 2000)),
         "set" => {
@@ -215,6 +363,10 @@ pub fn parse(s: &str) -> Option<Msg> {
             return Some(Msg { id, what: What::Hints(rev as u32, k, items) });
         }
         "layer" => What::Layer(layer(&o)),
+        "poke" => {
+            let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-1000.0, 1000.0));
+            What::Poke(word(&o, "n").parse().ok()?, n("x").zip(n("y")), screen(&o))
+        }
         "error" => What::Err(short("text", 500)),
         "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
         _ => return None,
@@ -237,7 +389,9 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Out(o) if x.0 == gen && x.1.id == id => Some(o), _ => None });
             if let Some(o) = old {
                 macro_rules! over { ($($k:ident)*) => { $(if n.$k.is_some() { o.$k = n.$k; })* } }
-                over!(bar sub menu ui isle ctl);
+                if n.ui.is_some() {o.patch.clear();}
+                o.patch.extend(n.patch);
+                over!(bar sub menu ui isle ctl extra revision);
                 return false;
             }
             What::Out(n)
@@ -267,9 +421,18 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
 
 /// 和子进程的连接
 #[derive(Default)]
-pub struct Link { tx: Option<Sender<String>>, gen: u32, inbox: Arc<Mutex<Inbox>>, /** 已经载入的插件 */ on: Vec<String>, born: Vec<Instant>, pub dark: bool }
+pub struct Link { private: std::collections::HashMap<String, Box<Link>>, tx: Option<Wire>, gen: u32, inbox: Arc<Mutex<Inbox>>, /** 已经载入的插件 */ on: Vec<String>, born: Vec<Instant>, pub dark: bool }
 impl Link {
-    fn send(&mut self, s: String) { if let Some(t) = &self.tx { let _ = t.send(s); } }
+    /// 子进程久久不收、攒满了：和它自己退出一样处理，结束掉，读的那边会报 Dead，再重新载入
+    fn send(&mut self, s: String) {
+        let Some(t) = &self.tx else { return };
+        if t.feed.send(&s) != Fed::Full { return; }
+        #[cfg(not(test))]
+        crate::config::log("插件进程一直不处理消息，重新启动它");
+        t.feed.shut(true);
+        // 读的线程只有在子进程已经退出时才拿着它，那就不用再管
+        if let Ok(mut c) = t.child.try_lock() { let _ = c.kill(); }
+    }
     fn start(&mut self, ui: isize) -> Result<(), String> {
         if self.tx.is_some() { return Ok(()); }
         self.born.retain(|t| t.elapsed() < Duration::from_secs(600));
@@ -282,10 +445,11 @@ impl Link {
         self.gen += 1;
         let gen = self.gen;
         let inbox = self.inbox.clone();
-        let (tx, rx) = channel::<String>();
+        let (feed, child) = (Arc::new(Feed::new(LINES, BYTES)), Arc::new(Mutex::new(c)));
+        let wire = Wire { feed: feed.clone(), child: child.clone() };
         let small = || std::thread::Builder::new().stack_size(256 * 1024);
         // 写在单独的线程：脚本正忙时管道会满，不能卡住界面。发送端没了就关掉管道，子进程随之退出
-        small().spawn(move || for s in rx { if w.write_all(s.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() { return; } }).map_err(e)?;
+        small().spawn(move || while let Some(s) = feed.pull() { if w.write_all(s.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() { return; } }).map_err(e)?;
         small().spawn(move || {
             let mut r = BufReader::new(r);
             let mut b = vec![];
@@ -296,14 +460,31 @@ impl Link {
                 if let Some(m) = std::str::from_utf8(&b).ok().and_then(parse) { tell(m); }
             }
             // 一行太长也按坏了处理
-            let _ = c.kill();
-            let _ = c.wait();
+            {
+                let mut c = child.lock().unwrap();
+                let _ = c.kill();
+                let _ = c.wait();
+            }
             tell(Msg { id: String::new(), what: What::Dead });
         }).map_err(e)?;
-        self.tx = Some(tx);
+        self.tx = Some(wire);
         Ok(())
     }
     /// 载入或重新载入一个插件；rest 是 load 消息里除了 t、id、dark 以外的部分
+    pub fn launch(&mut self, isolated:bool, ui:isize, id:&str, rest:&str, fields:&[crate::plugin::Field]) -> Result<(),String> {
+        if isolated {
+            if self.on.iter().any(|x| x==id) {
+                self.send(format!("{{\"t\":\"unload\",\"id\":{}}}",quote(id)));
+                self.on.retain(|x|x!=id);
+            }
+            let link=self.private.entry(id.into()).or_default();
+            link.dark=self.dark;
+            link.load(ui,id,rest,fields)
+        } else {
+            self.private.remove(id);
+            self.load(ui,id,rest,fields)
+        }
+    }
     pub fn load(&mut self, ui: isize, id: &str, rest: &str, fields: &[crate::plugin::Field]) -> Result<(), String> {
         self.start(ui)?;
         let rev = self.inbox.lock().unwrap().register(id, fields);
@@ -311,27 +492,31 @@ impl Link {
         if !self.has(id) { self.on.push(id.into()); }
         Ok(())
     }
-    pub fn reset(&mut self, id: &str, fields: &[crate::plugin::Field]) {
+    pub fn reset(&mut self, id: &str, fields: &[crate::plugin::Field]) { if let Some(child)=self.private.get_mut(id) {return child.reset(id,fields);}
         if !self.has(id) { return; }
         let rev = self.inbox.lock().unwrap().register(id, fields);
         self.send(format!("{{\"t\":\"reset\",\"id\":{},\"rev\":{rev}}}", quote(id)));
     }
-    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) { self.inbox.lock().unwrap().set_fields(id, fields); }
-    pub fn forget_sets(&mut self, id: &str) { self.inbox.lock().unwrap().forget(id); }
+    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) { if let Some(child)=self.private.get_mut(id) {return child.set_fields(id,fields);} self.inbox.lock().unwrap().set_fields(id, fields); }
+    pub fn forget_sets(&mut self, id: &str) { if let Some(child)=self.private.get_mut(id) {return child.forget_sets(id);} self.inbox.lock().unwrap().forget(id); }
     /// 只留下 keep 里的；一个都不剩就结束子进程
     pub fn keep(&mut self, keep: &[&str]) {
+        self.private.retain(|id,child|{
+            if keep.contains(&id.as_str()){true}else{child.keep(&[]);false}
+        });
         let gone: Vec<String> = self.on.iter().filter(|x| !keep.contains(&x.as_str())).cloned().collect();
         for id in gone { self.forget_sets(&id); self.send(format!("{{\"t\":\"unload\",\"id\":{}}}", quote(&id))); self.on.retain(|x| *x != id); }
         if self.on.is_empty() { self.tx = None; }
     }
     /// data 是 JSON 对象
-    pub fn event(&mut self, id: &str, name: &str, data: &str) {
+    pub fn event(&mut self, id: &str, name: &str, data: &str) { if let Some(child)=self.private.get_mut(id) {return child.event(id,name,data);}
         if self.has(id) { self.send(format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", quote(id), quote(name))); }
     }
-    pub fn has(&self, id: &str) -> bool { self.on.iter().any(|x| x == id) }
+    pub fn has(&self, id: &str) -> bool { if let Some(child)=self.private.get(id) {return child.has(id);} self.on.iter().any(|x| x == id) }
     /// 收到的消息。子进程没了时，Dead 换成每个受影响的插件各一条
     pub fn take(&mut self) -> Vec<Msg> {
         let mut o = vec![];
+        for link in self.private.values_mut() {o.extend(link.take());}
         let messages = std::mem::take(&mut self.inbox.lock().unwrap().queue);
         for (gen, m) in messages {
             if gen != self.gen || self.tx.is_none() { continue; }
@@ -340,7 +525,7 @@ impl Link {
                 (self.tx, _) = (None, self.born.push(Instant::now()));
                 self.inbox.lock().unwrap().fields.clear();
                 o.extend(std::mem::take(&mut self.on).into_iter().map(|id| Msg { id, what: What::Dead }));
-            } else if self.has(&m.id) { o.push(m); }
+            } else if self.on.contains(&m.id) { o.push(m); }
         }
         o
     }
@@ -350,6 +535,16 @@ impl Link {
 mod tests {
     use super::*;
     use crate::panel::Tag;
+    #[test]
+    fn isolate_only_provider_frames() {
+        let mut o = Out { extra: Some(serde_json::json!({"frame":{"rev":5},"commands":{},"dock":{}})), ..Default::default() };
+        assert!(o.only_island_frame());
+        o.isle = Some(None);
+        assert!(!o.only_island_frame());
+        o.isle = None;
+        o.extra.as_mut().unwrap()["commands"]["jump"] = "open".into();
+        assert!(!o.only_island_frame());
+    }
     fn out(s: &str) -> Out { match parse(s).unwrap().what { What::Out(o) => *o, x => panic!("{x:?}") } }
     /// 分栏摊平成文字写法的顺序，画布指令可以一条一个
     #[test]
@@ -367,11 +562,19 @@ mod tests {
         assert!(bare("true") && !bare("false"));
     }
     #[test]
+    fn pokes() {
+        let p = |s: &str| parse(&format!(r#"{{"t":"poke","id":"a",{s}}}"#)).map(|m| match m.what { What::Poke(n, by, on) => { assert_eq!(on, if s.contains("screen") { "ab" } else { "" }); (n, by) } x => panic!("{x:?}") });
+        assert_eq!((p(r#""n":3,"x":5,"y":-9999"#), p(r#""n":3,"x":null,"y":null"#)), (Some((3, Some((5.0, -1000.0)))), Some((3, None))));
+        assert_eq!(p(r#""n":3,"x":1,"y":2,"screen":"ab""#), Some((3, Some((1.0, 2.0)))));
+        assert!(p(r#""n":-1,"x":1,"y":1"#).is_none() && p(r#""x":1,"y":1"#).is_none());
+    }
+    #[test]
     fn layers() {
         let l = |s: &str| match parse(&format!(r#"{{"t":"layer","id":"a","name":"p","v":{s}}}"#)).unwrap().what { What::Layer(l) => l, x => panic!("{x:?}") };
         let a = l(r#"{"x":5,"draw":["circle 1 1 1 fg","circle 2 2 2 fg"],"hit":false}"#);
         assert_eq!((a.x, a.y, a.draw.as_ref().unwrap().len(), a.hit, a.gone), (Some(5.0), None, 2, Some(false), false));
         assert!(l("null").gone);
+        assert_eq!((a.screen, l(r#"{"screen":"ab"}"#).screen, l(r#"{"screen":null}"#).screen), (None, Some("ab".into()), Some(String::new())));
         let g = l(r#"{"level":"desktop","glass":18}"#);
         assert_eq!((g.near, l(r#"{"near":160}"#).near), (None, Some(160.0)));
         assert_eq!(l(r#"{"near":4000}"#).near, Some(4000.0));
@@ -379,6 +582,17 @@ mod tests {
             assert_eq!(l(bad).near, Some(0.0));
         }
         assert_eq!((g.deep, g.glass, l(r#"{"level":"top","glass":null}"#).glass, a.deep, a.glass), (Some(true), Some(18.0), Some(-1.0), None, None));
+        let mut p = l(r#"{"material":"liquid","alpha":0.25,"blur":1.5}"#);
+        assert_eq!((p.material, p.alpha, p.blur), (Some(Some(crate::config::LIQUID)), Some(Some(0.25)), Some(Some(1.0))));
+        assert!(p.join(&mut l(r#"{"x":4,"material":"bad","alpha":"NaN","blur":false}"#)));
+        assert_eq!((p.material, p.alpha, p.blur), (Some(Some(crate::config::LIQUID)), Some(Some(0.25)), Some(Some(1.0))));
+        assert!(p.join(&mut l(r#"{"material":"follow","alpha":null,"blur":null}"#)));
+        assert_eq!((p.material, p.alpha, p.blur), (Some(None), Some(None), Some(None)));
+        assert_eq!(l(r#"{"material":null}"#).material, Some(None));
+        assert_eq!(l(r#"{"alpha":-1}"#).alpha, Some(Some(0.0)));
+        for (name, style) in [("frost", 0), ("liquid", 1), ("clear", 2), ("solid", 3)] {
+            assert_eq!(l(&format!(r#"{{"material":"{name}"}}"#)).material, Some(Some(style)));
+        }
         // 没来得及处理的合并成一条；拿掉之后又放上来的不合并
         let mut v = vec![];
         let m = |x: crate::layer::Put| Msg { id: "a".into(), what: What::Layer(x) };
@@ -417,6 +631,83 @@ mod tests {
         let o = JsonObject::Parse(&HSTRING::from(object([("k", s)]))).unwrap();
         assert_eq!(word(&o, "k"), s);
         assert!(!quote(s).contains('\n'));
+    }
+    #[test]
+    fn feed_keeps_the_newest_state() {
+        let q = |s: &str| quote(s);
+        let ev = |id: &str, name: &str, data: &str| format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", q(id), q(name));
+        let at = |id: &str, l: &str, what: &str, x: i32| ev(id, "layer", &format!("{{\"name\":{},\"type\":\"{what}\",\"x\":{x}}}", q(l)));
+        let all = |f: &Feed| std::iter::from_fn(|| f.next()).collect::<Vec<_>>();
+        let f = Feed::new(99, 1 << 20);
+        let odd = "a\",\"type\":\"down";
+        // 只留最新的位置；别的插件、别的图层各算各的，名字里有引号也分得清
+        for x in 0..50 { f.send(&at("a", odd, "move", x)); f.send(&at("b", "p", "move", x)); f.send(&at("a", "p", "move", x)); }
+        assert_eq!(all(&f), [at("a", odd, "move", 49), at("b", "p", "move", 49), at("a", "p", "move", 49)]);
+        // 点击一下都不少，也不会跑到位置前面去
+        let v = [at("a", "p", "move", 1), at("a", "p", "down", 1), at("a", "p", "move", 2), at("a", "p", "up", 2), at("a", "p", "up", 2)];
+        for s in &v { assert_eq!(f.send(s), Fed::New); }
+        assert_eq!((f.send(&at("a", "p", "move", 3)), f.send(&at("a", "p", "move", 4))), (Fed::New, Fed::Over));
+        let got = all(&f);
+        assert!(got[..5] == v && got[5..] == [at("a", "p", "move", 4)]);
+        // 重新载入也是界线；靠近、离开只看最后一次，不和移动混在一起
+        let load = "{\"t\":\"load\",\"id\":\"a\",\"rev\":1}";
+        for s in [&ev("a", "space", "{\"w\":1}"), load, &ev("a", "space", "{\"w\":2}"), &at("a", "p", "near", 1), &at("a", "p", "move", 1), &at("a", "p", "far", 2)] { f.send(s); }
+        assert_eq!(all(&f), [ev("a", "space", "{\"w\":1}"), load.into(), ev("a", "space", "{\"w\":2}"), at("a", "p", "far", 2), at("a", "p", "move", 1)]);
+        // 输入框各记各的
+        let put = |act: &str, t: &str| ev("a", "input", &object([("act", act), ("text", t)]));
+        for s in [put("x", "1"), put("y", "1"), put("x", "12")] { f.send(&s); }
+        assert_eq!(all(&f), [put("x", "12"), put("y", "1")]);
+        for name in ["act", "show", "hide", "以后才有"] { for _ in 0..2 { assert_eq!(f.send(&ev("a", name, "{}")), Fed::New); } }
+        for t in ["place", "wheel", "enter", "leave"] { for _ in 0..2 { assert_eq!(f.send(&at("a", "p", t, 1)), Fed::New); } }
+        for s in ["", "坏的", "{\"t\":\"event\",\"id\":\"a", "{\"t\":\"event\",\"id\":\"a\\\""] { assert!(sort(s).1.is_none()); }
+    }
+    #[test]
+    fn feed_is_bounded() {
+        let act = "{\"t\":\"event\",\"id\":\"a\",\"name\":\"act\",\"data\":{}}";
+        let f = Feed::new(3, 1 << 20);
+        for _ in 0..3 { assert_eq!(f.send(act), Fed::New); }
+        assert_eq!(f.send(act), Fed::Full);
+        let f = Arc::new(Feed::new(99, act.len() * 2));
+        // 比上限还长的一条，空着时也过得去
+        assert_eq!(f.send(&"长".repeat(200)), Fed::New);
+        assert_eq!((f.send(act), f.next().map(|s| s.len()), f.send(act), f.send(act), f.send(act)), (Fed::Full, Some(600), Fed::New, Fed::New, Fed::Full));
+        // 等的一方在有空位后继续；关掉以后取完剩下的才结束
+        let (g, s) = (f.clone(), act.to_string());
+        let t = std::thread::spawn(move || g.wait(&s));
+        assert_eq!(f.pull().as_deref(), Some(act));
+        assert_eq!(t.join().unwrap(), Fed::New);
+        f.shut(false);
+        assert_eq!((f.send(act), f.pull().is_some(), f.pull().is_some(), f.pull()), (Fed::Shut, true, true, None));
+        assert_eq!(f.q.lock().unwrap().bytes, 0);
+    }
+    /// 子进程不收消息：界面这边不等，攒满后结束它，读的一方报告它没了
+    #[test]
+    fn stuck_process_is_ended() {
+        use std::os::windows::process::CommandExt;
+        // 不读标准输入、自己也不退出
+        let c = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdin(Stdio::piped()).stdout(Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap();
+        let (feed, child) = (Arc::new(Feed::new(4, 1 << 20)), Arc::new(Mutex::new(c)));
+        let mut l = Link { tx: Some(Wire { feed: feed.clone(), child: child.clone() }), on: vec!["a".into()], ..Default::default() };
+        for _ in 0..4 { l.event("a", "act", "{}"); }
+        assert!(child.lock().unwrap().try_wait().unwrap().is_none());
+        for _ in 0..100 { l.event("a", "act", "{}"); }
+        assert!(!child.lock().unwrap().wait().unwrap().success());
+        assert!(feed.next().is_none() && feed.send("x") == Fed::Shut);
+    }
+    #[test]
+    fn incremental_ui_is_merged_by_row_and_scoped_to_load() {
+        let mut inbox=Inbox::default();
+        let rev=inbox.register("a",&[]);
+        let full=parse(r#"{"t":"out","id":"a","ui":[{"tag":"text","text":"old"}]}"#).unwrap();
+        assert!(inbox.receive(1,full));
+        let patch=|text:&str|parse(&serde_json::json!({"t":"out","id":"a","rev":rev,"patch":[{"index":0,"row":{"tag":"text","text":text}}]}).to_string()).unwrap();
+        assert!(!inbox.receive(1,patch("first")));
+        assert!(!inbox.receive(1,patch("second")));
+        let What::Out(o)=&inbox.queue[0].1.what else {panic!()};
+        assert_eq!(o.patch[&0].text,"second");
+        inbox.register("a",&[]);
+        assert!(!inbox.receive(1,patch("late")));
+        assert!(inbox.queue.is_empty());
     }
     #[test]
     fn merging() {
@@ -528,5 +819,19 @@ mod tests {
         let run = ["run".to_string()];
         for t in ["https://a.com", ":settings", ""] { assert!(may_open(&[], t)); }
         for t in ["calc.exe", "file:///c:/x.exe", "runas:cmd", "C:\\a.lnk", "ms-settings:x"] { assert!(!may_open(&[], t) && may_open(&run, t), "{t}"); }
+    }
+    #[test]
+    fn menu_check_submenu_and_ui_indent() {
+        let o = out(r#"{"t":"out","id":"a","menu":[{"text":"速度","check":true,"items":[{"text":"慢","act":"s:1","check":"true"},{"sep":true},{"text":"深层","act":"s:2","check":"1","items":[{"text":"应截断","act":"s:3"}]}]},{"text":"静音","act":"mute","check":false}],"ui":[{"tag":"switch","text":"父项","check":true},{"tag":"slider","text":"子项","indent":true,"min":0,"max":10,"value":5},{"tag":"row","text":"平级","indent":false}]}"#);
+        let m = o.menu.unwrap();
+        assert_eq!(m.len(), 2);
+        assert!(m[0].check && !m[1].check);
+        assert_eq!(m[0].sub.len(), 3);
+        assert_eq!((m[0].sub[0].text.as_str(), m[0].sub[0].act.as_str(), m[0].sub[0].check), ("慢", "s:1", true));
+        assert!(m[0].sub[1].sep);
+        // 子菜单嵌套深度严格限 1 层
+        assert!(m[0].sub[2].check && m[0].sub[2].sub.is_empty());
+        let u = o.ui.unwrap();
+        assert_eq!((u[0].indent, u[1].indent, u[2].indent), (false, true, false));
     }
 }

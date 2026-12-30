@@ -10,44 +10,128 @@ use std::time::Instant;
 const SLIDE: f32 = 0.20;
 const PAGE: f32 = 0.16;
 const FLASH: f32 = 1.6;
+/// 高亮、气泡这类小变化用的，要快，不能拖住鼠标
+pub const QUICK: f32 = 0.11;
 
-struct Go { from: f32, to: f32, at: Instant, live: bool, /** 走完要几秒 */ len: f32 }
+struct Go { seen: bool, from: f32, to: f32, at: Instant, live: bool, /** 走完要几秒 */ len: f32 }
 #[derive(Default)]
 pub struct Glide {
     v: RefCell<HashMap<String, Go>>,
     /// 当前页，换页的时刻
-    page: RefCell<String>,
+    page: RefCell<Option<String>>,
     turn: Cell<Option<Instant>>,
     /// 滚动的目的地
     pub wheel: Cell<Option<f32>>,
+    /// 细分滚轮事件只合并到下一帧，避免触控板已有的惯性又被平滑一次。
+    precise: Cell<bool>,
+    /// 只能整行或整月翻动的面板积攒不足一格的输入。
+    remainder: Cell<i32>,
     beat: Cell<Option<Instant>>,
+    /// 面板外框和行的高度共用同一个时钟。
+    resize: Cell<Option<Instant>>,
+    /// 设置窗口的滚动条在哪；内容不够滚时没有
+    pub rail: Cell<Option<crate::launcher::Rail>>,
+    /// 滚动条正被拖着：内容紧跟鼠标，不再慢慢滑过去
+    pub held: Cell<bool>,
+    /// 会跟着滚动的那一块
+    pub view: Cell<Option<R>>,
     /// 从搜索结果跳过来的那一项，亮一会儿再暗下去
     flash: Cell<Option<(R, Instant)>>,
     /// 这一帧里还在动的地方，下一帧只重画这些
     spot: Cell<Option<R>>,
     /// 正要画的这一帧只画哪里
     pub part: Cell<Option<R>>,
+    /// 关掉了动画（设置里、系统里，或者正省电）：一律直接就位
+    pub still: Cell<bool>,
+    /// 平滑滚动上一帧停在哪。别处改了位置（搜索、换页、拖滚动条）就不再往旧目标滚
+    rolled: Cell<Option<f32>>,
 }
 
 fn ease(k: f32) -> f32 { 1.0 - (1.0 - k.clamp(0.0, 1.0)).powi(3) }
-fn speed() -> f32 { crate::fx::SPEED.load(std::sync::atomic::Ordering::Relaxed).clamp(50, 200) as f32 / 100.0 }
+/// 首帧不带上闲置时间，高刷新率用实际帧长。
+pub fn first_dt() -> f32 {
+    1.0 / crate::view::HZ.load(std::sync::atomic::Ordering::Relaxed).clamp(60, 240) as f32
+}
+
+/// 合成器偶尔错过一帧时，避免把整段阻塞时间变成一次突跳。
+/// 混合刷新率的桌面上仍允许较慢的屏幕按 60Hz 更新。
+fn step_dt(elapsed: f32, frame: f32) -> f32 {
+    elapsed.min((frame * 2.).max(1. / 60.))
+}
+
+/// 收起与放大各自从端点起步。途中反向沿用当前进度。
+pub fn approach(v: f32, to: f32, elapsed: f32, tau: f32) -> f32 {
+    let dt = if v == 0.0 || v == 1.0 { first_dt().min(0.008) } else { step_dt(elapsed, first_dt()) };
+    let n = v + (to - v) * (1.0 - (-dt / tau).exp());
+    if (n - to).abs() < 0.004 { to } else { n }
+}
+
+/// 顶栏和 Dock 同速进出，唤出比收起更快。等待收起时间仍由各自的感应逻辑决定。
+pub fn auto_hide(v: f32, to: f32, dt: f32, speed: f32) -> f32 {
+    approach(v, to, dt, (if to == 0.0 { 0.050 } else { 0.060 }) / speed)
+}
+
+pub fn speed() -> f32 { crate::fx::SPEED.load(std::sync::atomic::Ordering::Relaxed).clamp(50, 200) as f32 / 100.0 }
 
 impl Glide {
     /// 名为 key 的东西该在 to，现在画在哪。头一次见到直接就位
     pub fn at(&self, key: &str, to: f32) -> f32 { self.at_time(key, to, SLIDE, Instant::now()) }
     fn at_time(&self, key: &str, to: f32, len: f32, now: Instant) -> f32 {
         let mut m = self.v.borrow_mut();
-        let Some(g) = m.get_mut(key) else { m.insert(key.into(), Go { from: to, to, at: now, live: false, len }); return to };
+        let Some(g) = m.get_mut(key) else { m.insert(key.into(), Go { seen: true, from: to, to, at: now, live: false, len }); return to };
+        g.seen = true;
         let here = |g: &Go| if g.live { g.from + (g.to - g.from) * ease((now - g.at).as_secs_f32() * speed() / g.len) } else { g.to };
+        if self.still.get() { *g = Go { seen: true, from: to, to, at: now, live: false, len }; return to; }
         // 途中又改了主意：从现在的位置接着走
-        if g.to != to { *g = Go { from: here(g), to, at: now, live: true, len }; }
+        if g.to != to { *g = Go { seen: true, from: here(g), to, at: now, live: true, len }; }
         if g.live && (now - g.at).as_secs_f32() * speed() >= g.len { g.live = false; }
         here(g)
     }
+    /// 面板中以 @ 开头的临时控件只保留本帧可见项，脚本刷新和滚动不会积累旧键。
+    pub fn end_panel(&self) {
+        self.v.borrow_mut().retain(|k, g| !k.starts_with('@') || std::mem::take(&mut g.seen));
+    }
     /// 忘掉名字以 key 开头的，下次直接就位
     pub fn forget(&self, key: &str) { self.v.borrow_mut().retain(|k, _| !k.starts_with(key)); }
+    /// 只忘掉这一个：东西没了，再出现时算新来的
+    pub fn lose(&self, key: &str) { self.v.borrow_mut().remove(key); }
+    /// 同 at，走 len 秒
+    pub fn at_len(&self, key: &str, to: f32, len: f32) -> f32 { self.at_time(key, to, len, Instant::now()) }
+    /// 扩容、首绘有时会占去几帧，下一帧不把这些时间一次追完。
+    pub fn panel_height(&self, target: f32) -> f32 { self.height_at(target, Instant::now()) }
+    fn height_at(&self, target: f32, now: Instant) -> f32 {
+        if let Some(last) = self.resize.replace(Some(now)) {
+            let gap = now.saturating_duration_since(last);
+            let limit = std::time::Duration::from_millis(18);
+            if gap > limit && gap.as_millis() < 250 {
+                for (key, g) in self.v.borrow_mut().iter_mut() {
+                    if g.live && (key == "#height" || key.starts_with("@height:")) { g.at += gap - limit; }
+                }
+            }
+        }
+        self.at_time("#height", target, 0.155, now)
+    }
+    pub fn row_height(&self, key: &str, target: f32) -> f32 {
+        self.at_time(key, target, 0.155, self.resize.get().unwrap_or_else(Instant::now))
+    }
+    /// 新出现的东西露出来多少：头一次见到从 0 开始，走到 1
+    pub fn come(&self, key: &str) -> f32 { if !self.has(key) { self.put(key, 0.0); } self.at(key, 1.0) }
+    /// 亮起来多少（0..1），用于鼠标指着的高亮。没亮过的不记，平时不费事
+    pub fn lit(&self, key: &str, on: bool) -> f32 {
+        if !self.has(key) { if !on { return 0.0; } self.put(key, 0.0); }
+        let k = self.at_len(key, on as u8 as f32, QUICK);
+        if !on && k <= 0.0 { self.v.borrow_mut().remove(key); }
+        k
+    }
+    pub fn has(&self, key: &str) -> bool { self.v.borrow().contains_key(key) }
+    /// 有东西正滑着（不算滚动和换页）
+    pub fn sliding(&self) -> bool {
+        // 留出最后一次绘制的余量，已离屏的控件也不会无限请求新帧。
+        let speed = speed();
+        self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < g.len / speed + 0.15)
+    }
     /// 直接放到 x，之后从这里出发
-    fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { from: x, to: x, at: Instant::now(), live: false, len: SLIDE }); }
+    pub fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { seen: true, from: x, to: x, at: Instant::now(), live: false, len: SLIDE }); }
     /// 同 at，并记下它占的地方
     pub fn at_in(&self, key: &str, to: f32, r: R) -> f32 { self.slow_in(key, to, SLIDE, r) }
     /// 同上，走 len 秒
@@ -66,16 +150,19 @@ impl Glide {
     pub fn unmark(&self) { self.spot.set(None); }
     /// 开始新的一帧，取走上一帧记下的地方；没有记下就整个重画
     pub fn frame(&self) { self.part.set(self.spot.take()); }
+    /// 这一帧要滚动：会滚动的那一块要重画，侧栏和标题栏不用动
+    pub fn rolls(&self) { if let Some(r) = self.view.get() { self.mark(r); } }
     /// 告知正在画哪一页；换了页就忘掉旧页上的位置，开始淡入。返回淡入进度
     pub fn page(&self, id: &str) -> f32 {
         let mut p = self.page.borrow_mut();
-        if *p != id {
+        if p.as_deref() != Some(id) {
             self.v.borrow_mut().retain(|k, _| k.starts_with('#'));
-            self.wheel.set(None);
+            self.cancel_wheel();
             // 刚打开窗口时不淡入
-            self.turn.set(if p.is_empty() { None } else { Some(Instant::now()) });
-            *p = id.into();
+            self.turn.set(if p.is_none() || self.still.get() { None } else { Some(Instant::now()) });
+            *p = Some(id.into());
         }
+        if self.still.get() { self.turn.set(None); }
         let Some(t) = self.turn.get() else { return 1.0 };
         let k = t.elapsed().as_secs_f32() * speed() / PAGE;
         if k >= 1.0 { self.turn.set(None); }
@@ -94,14 +181,60 @@ impl Glide {
     }
     /// 还要不要逐帧重画。滚出去、没再画到的不会一直拖着
     pub fn moving(&self) -> bool {
-        self.wheel.get().is_some() || self.flash.get().is_some_and(|f| f.1.elapsed().as_secs_f32() < FLASH * 1.3) || self.turn.get().is_some_and(|t| t.elapsed().as_secs_f32() < 0.6) || self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < 0.6)
+        self.wheel.get().is_some() || self.flash.get().is_some_and(|f| f.1.elapsed().as_secs_f32() < FLASH * 1.3) || self.turn.get().is_some_and(|t| t.elapsed().as_secs_f32() < 0.6) || self.sliding()
+    }
+    pub fn cancel_wheel(&self) {
+        self.wheel.set(None);
+        self.precise.set(false);
+        self.beat.set(None);
+        self.rolled.set(None);
+    }
+    pub fn wheel_notches(&self, delta: i32) -> i32 {
+        let prev = self.remainder.get();
+        let total = if delta.signum() == prev.signum() { prev.saturating_add(delta) } else { delta };
+        self.remainder.set(total % 120);
+        total / 120
+    }
+    /// 从 now 出发，平滑滚到 to
+    pub fn wheel_to(&self, now: f32, to: f32) {
+        if self.wheel.get().is_some_and(|old| (old - now) * (to - now) <= 0.0) { self.beat.set(None); }
+        self.precise.set(false);
+        self.rolled.set(Some(now));
+        self.wheel.set(Some(to));
+    }
+    /// 整格同向连滚时累加，反向则从眼前的位置走。细分事件在同一帧内按有符号增量相加。
+    pub fn wheel_input(&self, now: f32, max: f32, delta: i32) {
+        if delta == 0 { return; }
+        let dy = -delta as f32 / 120.0 * 80.0;
+        if !self.on_path(now, max) { self.cancel_wheel(); }
+        let fine = delta % 120 != 0 || self.precise.get();
+        // 同帧收到整格和细分消息时都计入位移。切换到细分输入时丢弃上一帧的惯性。
+        let from = self.wheel.get().filter(|to| {
+            if fine { self.beat.get().is_none() } else { (*to - now) * dy > 0.0 }
+        }).unwrap_or(now);
+        let to = (from + dy).clamp(0.0, max);
+        if to == now { return self.cancel_wheel(); }
+        self.wheel_to(now, to);
+        if fine { self.beat.set(None); }
+        self.precise.set(fine);
+    }
+    fn on_path(&self, now: f32, max: f32) -> bool {
+        self.rolled.get().is_none_or(|r| (r.min(max) - now).abs() <= 0.01)
+    }
+    /// 面板滚一帧。滚的途中别处改了位置，就以那里为准
+    pub fn wheel_step(&self, now: f32, max: f32) -> f32 {
+        if self.wheel.get().is_none() { return now; }
+        if !self.on_path(now, max) { self.cancel_wheel(); return now; }
+        self.roll(now, max)
     }
     /// 往目的地滚一帧，返回新的位置
     pub fn roll(&self, now: f32, max: f32) -> f32 {
         let Some(to) = self.wheel.get().map(|t| t.clamp(0.0, max)) else { self.beat.set(None); return now };
-        let dt = self.beat.replace(Some(Instant::now())).map_or(0.008, |t| t.elapsed().as_secs_f32().min(0.05));
-        let x = now + (to - now) * (1.0 - (-dt / 0.055).exp());
-        if (to - x).abs() < 0.4 { self.wheel.set(None); self.beat.set(None); return to; }
+        if self.still.get() || self.held.get() || self.precise.get() { self.cancel_wheel(); return to; }
+        let dt = self.beat.replace(Some(Instant::now())).map_or_else(first_dt, |t| step_dt(t.elapsed().as_secs_f32(), first_dt()));
+        let x = now + (to - now) * (1.0 - (-dt * speed() / 0.032).exp());
+        if (to - x).abs() < 0.4 { self.cancel_wheel(); return to; }
+        self.rolled.set(Some(x));
         x
     }
 }
@@ -173,8 +306,95 @@ impl Carry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_frame_does_not_turn_into_a_large_scroll_or_hover_jump() {
+        for hz in [60., 90., 120., 144., 240.] {
+            let frame = 1. / hz;
+            assert_eq!(super::step_dt(frame, frame), frame);
+            assert_eq!(super::step_dt(1. / 60., frame), 1. / 60.);
+            assert!(super::step_dt(0.050, frame) <= (2. * frame).max(1. / 60.));
+        }
+    }
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn lights_up_and_forgets() {
+        let g = Glide::default();
+        // 没亮过的不占地方；亮起来从 0 开始
+        assert_eq!((g.lit("a", false), g.has("a")), (0.0, false));
+        assert!(g.lit("a", true) < 0.3 && g.moving());
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!((g.lit("a", true), g.moving()), (1.0, false));
+        assert!(g.lit("a", false) > 0.7);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!((g.lit("a", false), g.has("a")), (0.0, false));
+        assert!(g.come("b") < 0.3);
+        // 关掉动画：都直接到位，换页也不淡入
+        let g = Glide::default();
+        g.still.set(true);
+        assert_eq!((g.come("b"), g.lit("a", true), g.at("c", 1.0), g.at("c", 9.0)), (1.0, 1.0, 1.0, 9.0));
+        assert_eq!((g.page("1"), g.page("2"), g.moving()), (1.0, 1.0, false));
+        g.wheel_to(0.0, 80.0);
+        assert_eq!((g.wheel_step(0.0, 500.0), g.wheel.get()), (80.0, None));
+    }
+    #[test]
+    fn discrete_wheel_accumulates_by_direction() {
+        let g = Glide::default();
+        assert_eq!([30, 30, 30, 30].map(|d| g.wheel_notches(d)), [0, 0, 0, 1]);
+        assert_eq!([-90, 60, 180, -240].map(|d| g.wheel_notches(d)), [0, 0, 2, -2]);
+    }
+    #[test]
+    fn wheel_reverses_from_drawn_position() {
+        let g = Glide::default();
+        // 同向整格在一帧里累加，反向以刚刚显示的位置为准。
+        g.wheel_input(200.0, 800.0, -240);
+        g.wheel_input(200.0, 800.0, -120);
+        assert_eq!(g.wheel.get(), Some(440.0));
+        let x = g.wheel_step(200.0, 800.0);
+        assert!(x > 200.0 && x < 440.0);
+        g.wheel_input(x, 800.0, 120);
+        assert_eq!(g.wheel.get(), Some(x - 80.0));
+        assert!(g.wheel_step(x, 800.0) < x);
+        // 键盘或搜索已经改了位置，继续滚轮也不要从旧目标算。
+        g.wheel_input(600.0, 800.0, 120);
+        assert_eq!(g.wheel.get(), Some(520.0));
+        g.held.set(true);
+        assert_eq!((g.roll(600.0, 800.0), g.moving()), (520.0, false));
+    }
+    #[test]
+    fn fine_wheel_coalesces_without_a_tail() {
+        let g = Glide::default();
+        for d in [-30, -15, 15, -60] { g.wheel_input(30.0, 500.0, d); }
+        assert_eq!((g.wheel_step(30.0, 500.0), g.moving()), (90.0, false));
+        // 同一帧的细分和整格混合，设置页也不能丢增量。
+        for d in [-120, -30] { g.wheel_input(90.0, 500.0, d); }
+        assert_eq!((g.roll(90.0, 500.0), g.moving()), (190.0, false));
+        g.wheel_input(190.0, 500.0, -120);
+        let x = g.roll(190.0, 500.0);
+        assert!(x > 190.0 && x < 270.0);
+        for d in [-6, -3] { g.wheel_input(x, 500.0, d); }
+        assert_eq!((g.roll(x, 500.0), g.moving()), (x + 6.0, false));
+        g.wheel_input(1.0, 500.0, 30);
+        assert_eq!(g.wheel_step(1.0, 500.0), 0.0);
+        g.wheel_input(0.0, 500.0, 120);
+        assert!(!g.moving());
+    }
+    #[test]
+    fn wheel_gives_way() {
+        let g = Glide::default();
+        g.wheel_to(100.0, 260.0);
+        let x = g.wheel_step(100.0, 500.0);
+        assert!(x > 100.0 && x < 260.0);
+        std::thread::sleep(Duration::from_millis(8));
+        assert!(g.wheel_step(x, 500.0) > x);
+        // 途中搜索把位置归零：停在那里，不再滚回去
+        assert_eq!((g.wheel_step(0.0, 500.0), g.wheel.get()), (0.0, None));
+        // 内容变短，目的地跟着收
+        g.wheel_to(100.0, 900.0);
+        let (mut x, mut n) = (100.0, 0);
+        while g.wheel.get().is_some() { x = g.wheel_step(x, 200.0); std::thread::sleep(Duration::from_millis(4)); n += 1; assert!(n < 500); }
+        assert_eq!(x, 200.0);
+    }
     #[test]
     fn slides_and_rests() {
         let (g, t) = (Glide::default(), Instant::now());
@@ -196,6 +416,16 @@ mod tests {
         for i in 0..6 { assert!(hop(0.0, i) < 0.001 && hop(1.0, i) < 0.001, "{i}"); }
         assert!(hop(0.2, 0) > hop(0.2, 1) && hop(0.2, 1) > hop(0.2, 3));
         assert!((hop(0.5 / 1.7, 0) - 1.0).abs() < 0.001);
+    }
+    #[test]
+    fn comes_back_as_new() {
+        let g = Glide::default();
+        g.put("in-a", 1.0);
+        g.put("in-ab", 1.0);
+        assert_eq!(g.come("in-a"), 1.0);
+        g.lose("in-a");
+        // 名字以它开头的别的东西不受影响
+        assert!(g.come("in-a") < 0.5 && g.come("in-ab") == 1.0);
     }
     #[test]
     fn forgets() {
@@ -270,6 +500,75 @@ mod tests {
         g.frame();
         let p = g.part.get().unwrap();
         assert_eq!((p.x, p.y, p.w, p.h), (10.0, 0.0, 100.0, 70.0));
+    }
+    #[test]
+    fn follows_the_grip() {
+        // 拖着滚动条时一步到位，松手后滚轮照旧慢慢滑
+        let g = Glide::default();
+        g.held.set(true);
+        g.wheel.set(Some(300.0));
+        assert_eq!((g.roll(0.0, 500.0), g.wheel.get()), (300.0, None));
+        g.wheel.set(Some(900.0));
+        assert_eq!(g.roll(300.0, 500.0), 500.0);
+        g.held.set(false);
+        g.wheel.set(Some(0.0));
+        let x = g.roll(500.0, 500.0);
+        assert!(x > 0.0 && x < 500.0 && g.wheel.get().is_some());
+        // 只重画会滚动的那一块
+        g.rolls();
+        g.frame();
+        assert!(g.part.get().is_none());
+        g.view.set(Some(R::new(5.0, 6.0, 70.0, 80.0)));
+        g.rolls();
+        g.frame();
+        assert_eq!(g.part.get().map(|r| (r.x, r.y, r.w, r.h)), Some((5.0, 6.0, 70.0, 80.0)));
+    }
+    #[test]
+    fn size_and_rows_share_a_bounded_first_step() {
+        let (g, t) = (Glide::default(), Instant::now());
+        let at = |ms, target| {
+            let h = g.height_at(target, t + Duration::from_millis(ms));
+            assert_eq!(g.row_height("@height:1", target), h);
+            h
+        };
+        assert_eq!(at(0, 0.0), 0.0);
+        assert_eq!(at(1000, 100.0), 0.0);
+        let x = at(1060, 100.0);
+        assert!(x > 0.0 && x < 50.0);
+        assert_eq!(at(1060, 0.0), x);
+        assert_eq!(at(1600, 0.0), 0.0);
+    }
+    #[test]
+    fn dynamic_controls_only_keep_visible_state() {
+        let g = Glide::default();
+        g.at("#height", 100.0);
+        g.at("@row", 0.0);
+        g.end_panel();
+        assert_eq!(g.at_len("@row", 90.0, QUICK), 0.0);
+        g.end_panel();
+        assert!(g.moving());
+        g.end_panel();
+        assert!(!g.moving() && !g.has("@row") && g.has("#height"));
+    }
+    #[test]
+    fn restart_and_slow_transition() {
+        for idle in [0.008, 0.049, 0.09, 0.11, 1.0] {
+            assert_eq!(approach(0.0, 1.0, idle, 0.05), approach(0.0, 1.0, 0.008, 0.05));
+        }
+        let g = Glide::default();
+        assert_eq!(g.page(""), 1.0);
+        g.wheel_to(0.0, 80.0);
+        let first = g.wheel_step(0.0, 100.0);
+        g.beat.set(Some(Instant::now() - Duration::from_millis(400)));
+        assert!(g.page("edit") < 1.0 && g.rolled.get().is_none());
+        g.wheel_to(0.0, 80.0);
+        assert_eq!(g.wheel_step(0.0, 100.0), first);
+        let t = Instant::now() - Duration::from_millis(650);
+        g.at_time("long", 0.0, 1.1 * speed(), t);
+        g.at_time("long", 1.0, 1.1 * speed(), t);
+        assert!(g.sliding());
+        assert_eq!(g.at_time("long", 1.0, 1.1 * speed(), t + Duration::from_secs(2)), 1.0);
+        assert!(!g.sliding());
     }
     #[test]
     fn pages_and_wheel() {

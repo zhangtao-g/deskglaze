@@ -1,5 +1,7 @@
-//! 通知：官方 UserNotificationListener。只有主人在 Windows 隐私设置中允许后才读取；
+//! 系统通知经授权后通过 UserNotificationListener 读取。自绘弹窗另行按应用授权。
 //! 未授权时系统原生通知照常工作。通知内容只在内存中，不写日志。
+pub mod preview;
+use crate::tray::Who;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -14,21 +16,39 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Notifications::INotificationActivationCallback;
-use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, ShellExecuteW, AO_NONE};
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY, SW_SHOWNORMAL};
+use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, AO_NONE};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Note { pub id: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
+pub struct Note { pub id: u32, /** 代记提醒的来源进程，系统通知等未知来源为 0 */ pub pid: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
 
 pub enum Cmd { Sync, /** 通知库变了，看看通知有没有变 */ Check, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
 
 pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+// Dock 按到达时间处理，不等横幅轮到它。应用自己显示横幅时也要提醒。
+static ARRIVALS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn record_arrivals(ids: &mut Vec<u32>, all: &[Note], seen: &HashSet<u32>, first: bool) {
+    for n in all {
+        if (n.is_local() || !first && n.is_system()) && !crate::update::own_note(n.id)
+            && !seen.contains(&n.id) && !ids.contains(&n.id) { ids.push(n.id); }
+    }
+}
+
+pub fn take_arrivals() -> Vec<Note> {
+    let list = LIST.lock().unwrap();
+    let ids = std::mem::take(&mut *ARRIVALS.lock().unwrap());
+    if ids.is_empty() { return vec![]; }
+    list.iter().filter(|n| ids.contains(&n.id)).cloned().collect()
+}
 /// 不走系统通知的应用（微信、飞书等）闪烁图标时，我们代记的一条：(通知, 是否弹横幅)；aumid 里放程序路径
 static LOCAL: Mutex<Vec<(Note, bool)>> = Mutex::new(Vec::new());
 /// 本程序自己的、要一直留在通知中心的（有更新等），见 hold
 static HELD: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
+const LOCAL_IDS: u32 = 0x0700_0000;
+const PREVIEW: u32 = OURS + LOCAL_IDS;
 /// 插件弹的提醒用这个编号，aumid 里放插件标识；不进通知列表
 pub const PLUG: u32 = u32::MAX - 2;
 impl Note {
@@ -37,20 +57,35 @@ impl Note {
     pub fn is_system(&self) -> bool { self.id < OURS && !self.aumid.is_empty() }
     /// 图标/窗口闪烁时由本程序代记的「有新消息」
     pub fn is_local(&self) -> bool { self.id >= OURS && self.id < PLUG && !self.aumid.is_empty() }
+    pub fn is_preview(&self) -> bool { (PREVIEW..PREVIEW + LOCAL_IDS).contains(&self.id) }
+    pub fn sender(&self) -> Who { Who { exe: self.aumid.clone(), pid: self.pid } }
     /// 点了之后做什么
-    pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone()) } }
+    pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone(), self.pid) } }
 }
 pub fn now_filetime() -> i64 {
     let f = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
     ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
 }
-/// 每个程序只留最新一条；banner 为假时只记进通知中心和 Dock 红点（例如应用自身已弹出消息卡片）
-pub fn local(app: &str, exe: &str, banner: bool) {
-    static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);
+/// 每个程序只留最新一条，开着几份的每份一条；banner 为假时只记进通知中心和 Dock 红点（例如应用自身已弹出消息卡片）
+pub fn local(app: &str, who: &Who, banner: bool) {
+    put_local(app, who, banner, None);
+}
+pub fn put_local(app: &str, who: &Who, banner: bool, preview: Option<(String, String)>) {
+    static ID: AtomicU32 = AtomicU32::new(0);
     let time = now_filetime();
     let mut l = LOCAL.lock().unwrap();
-    l.retain(|(n, _)| !n.aumid.eq_ignore_ascii_case(exe));
-    l.push((Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time }, banner));
+    let mine = |n: &Note| who.same(&n.aumid, n.pid);
+    // 任务栏与托盘可能先后闪烁，合并同一轮提醒，也不要用通用提醒覆盖刚读到的正文。
+    if l.iter().any(|(n, _)| mine(n) && match &preview {
+        None if n.is_preview() => time.saturating_sub(n.time) < 50_000_000,
+        None => crate::compat::wechat(&who.exe) && time.saturating_sub(n.time) < 25_000_000,
+        Some((title, body)) => n.is_preview() && time.saturating_sub(n.time) < 10_000_000 && n.title == *title && n.body == *body,
+    }) { return; }
+    let base = if preview.is_some() { PREVIEW } else { OURS };
+    let id = base + ID.fetch_add(1, Relaxed) % LOCAL_IDS;
+    let (title, body) = preview.unwrap_or_else(|| (t!("notify.message").into(), t!("notify.message.open").into()));
+    l.retain(|(n, _)| !mine(n));
+    l.push((Note { pid: who.pid, id, app: app.into(), aumid: who.exe.clone(), title, body, time }, banner));
     drop(l);
     send(Cmd::Sync);
 }
@@ -70,6 +105,8 @@ fn held(old: &[Note], new: Vec<Note>, now: i64) -> Vec<Note> {
 }
 /// 有没有替这个程序记着新消息：Dock 图标上亮红点
 pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|(n, _)| n.aumid.eq_ignore_ascii_case(exe)) }
+/// 同上，只算这一份的：开着几份的，各自的托盘图标只为自己的提醒闪
+pub fn waiting_for(who: &Who) -> bool { LOCAL.lock().unwrap().iter().any(|(n, _)| who.same(&n.aumid, n.pid)) }
 /// 主人点通知去了这个应用：它还排着队的横幅不用再弹
 pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
     // 判断时可能要向系统查应用路径，不能一直锁着队列：先抄一份出来比
@@ -77,14 +114,21 @@ pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
     let hit: Vec<Note> = all.into_iter().filter(|n| f(n)).collect();
     if !hit.is_empty() { FRESH.lock().unwrap().retain(|n| !hit.contains(n)); }
 }
-/// 主人已经切到这个程序：代记的那条不用留了
-pub fn seen(exe: &str) {
-    if exe.is_empty() { return; }
-    FRESH.lock().unwrap().retain(|n| !(n.is_local() && n.aumid.eq_ignore_ascii_case(exe)));
+/// 主人已经切到这个程序：代记的那条不用留了。开着几份的，别的那几份还留着
+pub fn seen(who: &Who) {
+    if who.exe.is_empty() { return; }
+    let mine = |n: &Note| n.is_local() && who.same(&n.aumid, n.pid);
+    FRESH.lock().unwrap().retain(|n| !mine(n));
     let mut l = LOCAL.lock().unwrap();
     let k = l.len();
-    l.retain(|(n, _)| !n.aumid.eq_ignore_ascii_case(exe));
+    l.retain(|(n, _)| !mine(n));
     if l.len() != k { drop(l); send(Cmd::Sync); }
+}
+
+pub fn clear_disabled_previews(cfg: &crate::config::Opts) {
+    let disabled: Vec<_> = LOCAL.lock().unwrap().iter().filter(|(n, _)| n.is_preview() && !preview::enabled(cfg, &n.aumid))
+        .map(|(n, _)| n.aumid.clone()).collect();
+    for exe in disabled { seen(&Who { exe, pid: 0 }); }
 }
 
 static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -112,7 +156,47 @@ static SHOWN: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub const RECENT: usize = 5;
 fn forget(f: impl Fn(&Note) -> bool) { SHOWN.lock().unwrap().retain(|n| !f(n)); }
 pub fn forget_all() { forget(|_| true); }
+pub fn shown_app(id: u32) -> String {
+    SHOWN.lock().unwrap().iter().find(|n| n.id == id).map(|n| n.app.clone()).unwrap_or_default()
+}
+
+/// The desktop app has used both WeChat.exe and Weixin.exe. Match complete
+/// names only, so unrelated apps such as the input method cannot claim its icon.
+fn chat_name(name: &str) -> bool {
+    ["微信","wechat","weixin","wechat.exe","weixin.exe","tencent.wechat","tencent.weixin"].iter().any(|s| name.trim().eq_ignore_ascii_case(s))
+}
+fn qq_name(name: &str) -> bool {
+    ["QQ", "QQ.exe", "Tencent.QQ", "Tencent.QQNT", "QQNT"].iter().any(|s| name.trim().eq_ignore_ascii_case(s))
+}
+impl Note {
+    pub fn is_qq(&self) -> bool { qq_name(&self.app) || qq_name(&self.aumid) }
+    pub fn has_chat_alias(&self) -> bool { chat_name(&self.app) || chat_name(&self.aumid) || self.is_qq() }
+    pub fn matches_icon(&self, exe: &str, app_id: &str) -> bool {
+        if self.plug().is_some() || exe.is_empty() { return false; }
+        if !self.aumid.is_empty() && (self.aumid.eq_ignore_ascii_case(exe) || self.aumid.eq_ignore_ascii_case(app_id)) { return true; }
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+        if self.is_qq() { return name.eq_ignore_ascii_case("QQ.exe"); }
+        chat_name(name) && self.has_chat_alias()
+    }
+}
+
+#[test]
+fn notification_icon_aliases_are_exact() {
+    let mut n = Note { pid: 0, id: 77, app: "微信".into(), aumid: "Tencent.WeChat".into(), title: String::new(), body: String::new(), time: 0 };
+    assert!(n.matches_icon(r"D:\Apps\Weixin.exe", ""));
+    assert!(n.matches_icon("WECHAT.EXE", ""));
+    assert!(!n.matches_icon("WeChatAppEx.exe", ""));
+    n.app = "微信输入法".into();
+    n.aumid.clear();
+    assert!(!n.matches_icon("Weixin.exe", ""));
+    n.aumid = "Sample.Publisher".into();
+    assert!(n.matches_icon("demo.exe", "sample.publisher"));
+    n.id = PLUG;
+    assert!(!n.matches_icon("demo.exe", "sample.publisher"));
+}
+
 pub fn remember(n: &Note) {
+    if n.is_preview() { return; } // 仅保留在未读列表，切到应用或关闭选项后不留副本。
     let mut n = n.clone();
     // 插件的提醒、本程序的提示没有时间
     if n.time == 0 { n.time = now_filetime(); }
@@ -229,10 +313,47 @@ fn read(n: &UserNotification, apps: &mut Apps, rows: &[Row]) -> Option<Note> {
     let mut t = v.as_ref().and_then(|v| v.GetBinding(&KnownNotificationBindings::ToastGeneric().ok()?).ok()).map(texts).unwrap_or_default();
     // 老程序用的是旧模板（ToastText01 等），不在 ToastGeneric 里
     if t.is_empty() { t = v.and_then(|v| v.Bindings().ok()).into_iter().flatten().map(texts).find(|t| !t.is_empty()).unwrap_or_default(); }
-    let mut t = t.into_iter();
-    let title = t.next().unwrap_or_else(|| t!("notify.untitled").into());
-    let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
-    Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time })
+    let app = system_app_name(app, &aumid);
+    let (title, body) = notification_text(&app, &aumid, t);
+    Some(Note { pid: 0, id, app, aumid, title, body, time })
+}
+
+fn system_app_name(app: String, aumid: &str) -> String {
+    if chat_name(&app) || chat_name(aumid) { return t!("app.wechat").into(); }
+    if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app }
+}
+
+fn notification_text(app: &str, aumid: &str, texts: Vec<String>) -> (String, String) {
+    if qq_name(app) || qq_name(aumid) {
+        // QQ 的应用名、会话和正文有时合在一个文本元素里。灵动岛只展示正文第一行。
+        let mut lines: Vec<_> = texts.iter().flat_map(|s| s.lines()).map(str::trim).filter(|s| !s.is_empty()).collect();
+        if lines.len() >= 3 && lines[0].eq_ignore_ascii_case("QQ") { lines.remove(0); }
+        if let Some((title, body)) = lines.split_first() { return (title.to_string(), body.join("\n")); }
+    }
+    let mut t = texts.into_iter();
+    (t.next().unwrap_or_else(|| t!("notify.untitled").into()), t.collect::<Vec<_>>().join("\n"))
+}
+
+fn changed_qq(old: &Note, next: &Note) -> bool {
+    next.is_qq() && next.is_system() && old.id == next.id && old.aumid == next.aumid
+        && (old.title != next.title || old.body != next.body)
+}
+
+fn append_local(all: &mut Vec<Note>) -> HashSet<u32> {
+    let local = LOCAL.lock().unwrap();
+    all.extend(local.iter().map(|(n, _)| n.clone()));
+    let silent = local.iter().filter(|(_, banner)| !*banner).map(|(n, _)| n.id).collect();
+    drop(local);
+    all.extend(HELD.lock().unwrap().iter().cloned());
+    silent
+}
+
+fn queue_banners(fresh: &mut Vec<Note>, seen: &HashSet<u32>, all: &[Note], silent: &HashSet<u32>, first: bool) {
+    // 去掉已经被替换或清掉的通知，保留本程序单独排队的提示。
+    fresh.retain(|n| n.aumid.is_empty() || (seen.contains(&n.id) && all.iter().any(|a| a.id == n.id) && !silent.contains(&n.id)));
+    // 第一次同步只略过系统历史。闪烁和预览来自本次运行，无需系统通知权限。
+    fresh.extend(all.iter().filter(|n| (!first || n.is_local()) && !seen.contains(&n.id)
+        && !silent.contains(&n.id) && !crate::update::own_note(n.id)).cloned());
 }
 
 /// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径
@@ -426,11 +547,10 @@ pub fn follow(id: u32, link: String, app: String, fallback_win: Option<isize>, f
     // 趁刚收到点击输入先放行前台权限，避免后台应用通过协议拉起窗口时被系统拦截成任务栏闪烁
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(&link), None, None, SW_SHOWNORMAL);
-        if r.0 as isize <= 32 { fallback_open(&app, fallback_win, fallback_tray); }
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if crate::tasks::shell_execute(&link, "", "", "open").is_err() { fallback_open(&app, fallback_win, fallback_tray); }
         send(Cmd::Remove(id));
-        CoUninitialize();
+        if com.is_ok() { CoUninitialize(); }
     });
 }
 
@@ -883,6 +1003,10 @@ pub fn start(ui: HWND) {
                 } else { Ok(sys.clone()) };
                 if let Ok(mut all) = got {
                     if ask {
+                        // QQ 可能复用同一通知编号。只在正文或会话变更时替换队列中的旧预览。
+                        for n in all.iter().filter(|n| n.is_qq()) {
+                            if sys.iter().any(|old| changed_qq(old, n)) { seen.remove(&n.id); }
+                        }
                         tries = if rows == was { tries.saturating_add(1) } else { 1 };
                         was = rows;
                         sys = all.clone();
@@ -922,31 +1046,35 @@ pub fn start(ui: HWND) {
                             }
                         }
                     }
-                    let local_snap: Vec<(Note, bool)> = LOCAL.lock().unwrap().clone();
-                    let silent_ids: HashSet<u32> = local_snap.iter().filter(|(_, banner)| !*banner).map(|(n, _)| n.id).collect();
-                    all.extend(local_snap.into_iter().map(|(n, _)| n));
-                    all.extend(HELD.lock().unwrap().iter().cloned());
+                    let silent_ids = append_local(&mut all);
                     gone.retain(|id| all.iter().any(|n| n.id == *id));
                     all.retain(|n| !gone.contains(&n.id));
                     all.sort_by_key(|n| -n.time);
-                    {
-                        // 排着队还没弹的横幅：通知已经不在了（被应用换成新的、被清掉、应用已经切到前台）就不必再弹。
-                        // 没有应用标识的是本程序自己的提示，不在系统通知里，留着
-                        let mut f = FRESH.lock().unwrap();
-                        f.retain(|n| n.aumid.is_empty() || (all.iter().any(|a| a.id == n.id) && !silent_ids.contains(&n.id)));
-                        if !first { f.extend(all.iter().filter(|n| !seen.contains(&n.id) && !silent_ids.contains(&n.id) && !crate::update::own_note(n.id)).cloned()); }
-                    }
+                    queue_banners(&mut FRESH.lock().unwrap(), &seen, &all, &silent_ids, first);
                     // 内容也要比：下载进度之类的通知会原地更新
                     let same = !first && *LIST.lock().unwrap() == all;
-                    seen = all.iter().map(|n| n.id).collect();
-                    if !faked() { *LIST.lock().unwrap() = all; }
+                    let next = all.iter().map(|n| n.id).collect();
+                    if !faked() {
+                        let mut list = LIST.lock().unwrap();
+                        record_arrivals(&mut ARRIVALS.lock().unwrap(), &all, &seen, first);
+                        *list = all;
+                    }
+                    seen = next;
                     first = false;
                     if !same { IDLE.store(0, Relaxed); } else if check { IDLE.fetch_add(1, Relaxed); }
                     if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
                 }
             } else {
                 was = None;
-                *LIST.lock().unwrap() = LOCAL.lock().unwrap().iter().map(|(n, _)| n.clone()).chain(HELD.lock().unwrap().iter().cloned()).collect();
+                // 应用弹窗的授权独立于系统通知权限。此处不读取或重播系统通知。
+                let mut all = vec![];
+                let silent_ids = append_local(&mut all);
+                queue_banners(&mut FRESH.lock().unwrap(), &seen, &all, &silent_ids, true);
+                let mut list = LIST.lock().unwrap();
+                record_arrivals(&mut ARRIVALS.lock().unwrap(), &all, &seen, first);
+                seen.retain(|id| *id < OURS);
+                seen.extend(all.iter().map(|n| n.id));
+                *list = all;
             }
             tell();
             match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }
@@ -958,8 +1086,95 @@ pub fn start(ui: HWND) {
 mod tests {
     use super::*;
     #[test]
+    fn dock_arrivals_skip_history_and_merge_repeated_syncs() {
+        let note = |id| Note { pid: 0, id, app: "A".into(), aumid: "a".into(), title: "".into(), body: "".into(), time: 0 };
+        let mut ids = Vec::new();
+        record_arrivals(&mut ids, &[note(1)], &HashSet::new(), true);
+        assert!(ids.is_empty());
+        for _ in 0..2 {
+            record_arrivals(&mut ids, &[note(1), note(2), note(OURS), note(PREVIEW), note(PLUG)], &HashSet::from([1]), false);
+        }
+        assert_eq!(ids, [2, OURS, PREVIEW]);
+    }
+    #[test]
+    fn qq_preview_preserves_sender_and_detects_replaced_messages() {
+        let parts = |app, text: &[&str]| notification_text(app, "", text.iter().map(|s| s.to_string()).collect());
+        let group = ("例会".to_string(), "小周：收到\n明天见".to_string());
+        assert_eq!(parts("QQ", &["QQ", "例会", "小周：收到", "明天见"]), group);
+        assert_eq!(parts("QQ", &["例会\r\n小周：收到\n明天见"]), group);
+        assert_eq!(parts("QQ", &["QQ", "有新消息"]), ("QQ".into(), "有新消息".into()));
+        assert_eq!(parts("QQ音乐", &["QQ", "歌手", "曲名"]), ("QQ".into(), "歌手\n曲名".into()));
+        let n = Note { pid: 0, id: 19, app: "QQ".into(), aumid: "Tencent.QQ".into(), title: group.0, body: group.1, time: 1 };
+        assert!(n.matches_icon(r"C:\QQNT\QQ.exe", "") && !n.matches_icon("QQMusic.exe", "") && !n.matches_icon("Weixin.exe", ""));
+        assert!(!changed_qq(&n, &Note { time: 2, ..n.clone() }));
+        assert!(changed_qq(&n, &Note { body: "早上见".into(), ..n.clone() }));
+    }
+
+    #[test]
+    fn popup_details_replace_generic_alerts_and_clear_on_disable() {
+        let exe = r"C:\DeskGlazeTest\Lark.exe";
+        let who = Who { exe: exe.into(), pid: 0 };
+        local("Lark", &who, false);
+        let put = |body: &str| put_local("Lark", &who, true, Some(("项目群".into(), body.into())));
+        let get = || LOCAL.lock().unwrap().iter().find(|(n, _)| n.aumid == exe).cloned().unwrap();
+        put("第一条");
+        let (n, banner) = get();
+        assert!(n.is_preview() && n.is_local() && banner);
+        let mut queue = vec![Note { id: 1, ..n.clone() }];
+        let ids = HashSet::from([n.id]);
+        queue_banners(&mut queue, &HashSet::new(), std::slice::from_ref(&n), &HashSet::new(), true);
+        queue_banners(&mut queue, &ids, std::slice::from_ref(&n), &HashSet::new(), true);
+        assert_eq!(queue, [n.clone()]);
+        queue_banners(&mut queue, &ids, &[], &HashSet::new(), true);
+        assert!(queue.is_empty());
+        put("第一条");
+        local("Lark", &who, true);
+        assert_eq!(get().0, n);
+        put("第二条");
+        assert_eq!(get().0.body, "第二条");
+        clear_disabled_previews(&crate::config::Opts::default());
+        assert!(!waiting(exe));
+    }
+    #[test]
+    fn wechat_notification_names() {
+        for (app, id) in [("Weixin", ""), ("WeChat", "Tencent.WeChat"), ("", "Tencent.Weixin"), ("微信", "")] {
+            assert_eq!(system_app_name(app.into(), id), t!("app.wechat"));
+        }
+        assert_eq!(system_app_name("微信输入法".into(), "Tencent.WeType"), "微信输入法");
+        assert_eq!(system_app_name("企业微信".into(), "WXWork.exe"), "企业微信");
+        assert_eq!(system_app_name(String::new(), "Other.Mail"), "Mail");
+    }
+    #[test]
+    fn wechat_tray_and_taskbar_flash_share_one_arrival() {
+        let exe = r"C:\DeskGlazeTest\Weixin.exe";
+        let id = || LOCAL.lock().unwrap().iter().find(|(n, _)| n.aumid == exe).unwrap().0.id;
+        let who = Who { exe: exe.into(), pid: 0 };
+        local("微信", &who, true);
+        let original = id();
+        local("微信", &who, true);
+        assert_eq!(id(), original);
+        seen(&who);
+        local("微信", &who, true);
+        assert_ne!(id(), original);
+        seen(&who);
+    }
+    #[test]
+    fn flash_banner_survives_first_sync_and_missing_system_access() {
+        let note = |id| Note { pid: 0, id, app: "微信".into(), aumid: "Weixin.exe".into(), title: "".into(), body: "".into(), time: 0 };
+        let all = [note(1), note(OURS), note(OURS + 1)];
+        let silent = HashSet::from([OURS + 1]);
+        let mut queue = vec![];
+        queue_banners(&mut queue, &HashSet::new(), &all, &silent, true);
+        assert_eq!(queue, [note(OURS)]);
+        let seen = all.iter().map(|n| n.id).collect();
+        queue_banners(&mut queue, &seen, &all[1..], &silent, true);
+        assert_eq!(queue, [note(OURS)]);
+        queue_banners(&mut queue, &seen, &[], &silent, true);
+        assert!(queue.is_empty());
+    }
+    #[test]
     fn recent_notes() {
-        let n = |id: u32, app: &str, title: &str, time: i64| Note { id, app: app.into(), aumid: app.into(), title: title.into(), body: String::new(), time };
+        let n = |id: u32, app: &str, title: &str, time: i64| Note { pid: 0, id, app: app.into(), aumid: app.into(), title: title.into(), body: String::new(), time };
         let ids = |v: Vec<Note>| v.iter().map(|n| n.id).collect::<Vec<_>>();
         let list = vec![n(9, "a", "9", 90), n(4, "b", "4", 40)];
         // 弹过又被系统收走的补上，按时间排；还在列表里的、内容相同的不重复
@@ -1023,7 +1238,7 @@ mod tests {
     #[test]
     fn system_is_asked_only_when_changed() {
         let row = |id: u32, v: &str| (id, v.to_string(), "a".to_string());
-        let note = |id| Note { id, app: String::new(), aumid: "a".into(), title: String::new(), body: String::new(), time: 0 };
+        let note = |id| Note { pid: 0, id, app: String::new(), aumid: "a".into(), title: String::new(), body: String::new(), time: 0 };
         let one = Some(vec![row(1, "x")]);
         // 头一次、库读不了、被清掉、多了一条、内容更新：要取
         assert!(stale(&one, &None, &[], 0) && stale(&None, &None, &[note(1)], 9) && stale(&Some(vec![]), &one, &[note(1)], 1));
@@ -1192,7 +1407,7 @@ mod tests {
 
     #[test]
     fn held_notes_keep_their_time() {
-        let n = |id, title: &str, time| Note { id, app: "DeskGlaze".into(), aumid: String::new(), title: title.into(), body: String::new(), time };
+        let n = |id, title: &str, time| Note { pid: 0, id, app: "DeskGlaze".into(), aumid: String::new(), title: title.into(), body: String::new(), time };
         let v = held(&[n(1, "a", 5), n(2, "b", 6)], vec![n(1, "a", 0), n(2, "c", 0), n(3, "d", 0)], 9);
         assert_eq!(v, [n(1, "a", 5), n(2, "c", 9), n(3, "d", 9)]);
         assert!(held(&v, vec![], 9).is_empty());
@@ -1203,25 +1418,95 @@ mod tests {
         assert_eq!(target("{6D80}/Nutstore/NutstoreClient.exe"), "shell:AppsFolder\\{6D80}\\Nutstore\\NutstoreClient.exe");
         let exe = "C:\\DeskGlazeTest\\SeenCleanup.exe";
         let sys_aumid = "deskglaze.test.seen";
-        let sys_note = Note { id: 42, app: "Demo".into(), aumid: sys_aumid.into(), title: "hi".into(), body: "body".into(), time: 1 };
-        let loc_note = Note { id: OURS + 7, app: "Demo".into(), aumid: exe.into(), title: "msg".into(), body: "open".into(), time: 2 };
+        let sys_note = Note { pid: 0, id: 42, app: "Demo".into(), aumid: sys_aumid.into(), title: "hi".into(), body: "body".into(), time: 1 };
+        let loc_note = Note { pid: 0, id: OURS + 7, app: "Demo".into(), aumid: exe.into(), title: "msg".into(), body: "open".into(), time: 2 };
         assert!(sys_note.is_system() && !sys_note.is_local());
         assert!(loc_note.is_local() && !loc_note.is_system());
-        assert!(!Note { id: PLUG, app: "P".into(), aumid: "p".into(), title: String::new(), body: String::new(), time: 0 }.is_local());
+        assert!(!Note { pid: 0, id: PLUG, app: "P".into(), aumid: "p".into(), title: String::new(), body: String::new(), time: 0 }.is_local());
         LOCAL.lock().unwrap().push((loc_note.clone(), true));
         FRESH.lock().unwrap().extend([sys_note.clone(), loc_note.clone()]);
-        seen("c:\\deskglazetest\\seencleanup.exe");
+        let who = |exe: &str| Who { exe: exe.into(), pid: 0 };
+        seen(&who("c:\\deskglazetest\\seencleanup.exe"));
         assert!(!waiting(exe));
         assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid.eq_ignore_ascii_case(exe)));
         assert!(FRESH.lock().unwrap().iter().any(|n| n.aumid == sys_aumid));
         opened_match(|n| n.aumid.eq_ignore_ascii_case(sys_aumid));
         assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid == sys_aumid));
         // 静默代记（应用已有自绘弹窗）：waiting 仍为真，但 banner 标志为假
-        local("Demo", exe, false);
+        local("Demo", &who(exe), false);
         assert!(waiting(exe));
         assert!(LOCAL.lock().unwrap().iter().any(|(n, b)| n.aumid.eq_ignore_ascii_case(exe) && !*b));
-        seen(exe);
+        seen(&who(exe));
         assert!(!waiting(exe));
+    }
+
+    /// 开着两个微信：各记各的，看过一个，另一个的还在
+    #[test]
+    fn each_copy_keeps_its_own() {
+        use crate::tray::{Icon, Seat, ICONS};
+        let _one = crate::tray::tests::ONE.lock().unwrap();
+        let exe = "C:\\DeskGlazeTest\\Twins.exe";
+        let who = |pid| Who { exe: exe.into(), pid };
+        let open = |v: &[u32]| *ICONS.lock().unwrap() = v.iter().map(|&pid| Icon { exe: exe.into(), seat: Seat { pid, ..Default::default() }, ..Default::default() }).collect();
+        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (n.id, n.pid)).collect::<Vec<_>>();
+        let pids = || left().iter().map(|x| x.1).collect::<Vec<_>>();
+        open(&[10, 20]);
+        for p in [10, 20, 10] { local("微信", &who(p), true); }
+        assert_eq!(pids(), [20, 10]);
+        FRESH.lock().unwrap().extend(LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| n.clone()));
+        let first = left()[1].0;
+        let toast = LOCAL.lock().unwrap().iter().find(|(n, _)| n.id == first).unwrap().0.clone();
+        seen(&who(20));
+        assert_eq!((pids(), waiting(exe)), (vec![10], true));
+        assert_eq!(FRESH.lock().unwrap().iter().filter(|n| n.aumid == exe).map(|n| n.id).collect::<Vec<_>>(), [first]);
+        // 提醒收掉以后，还在屏幕上的横幅仍认得是谁的
+        seen(&who(10));
+        assert!(pids().is_empty() && !waiting(exe));
+        assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid == exe));
+        // 只开着一个：不分进程，和以前一样只留一条
+        open(&[10]);
+        for p in [10, 30] { local("微信", &who(p), true); }
+        assert_eq!(pids(), [30]);
+        seen(&who(10));
+        assert!(!waiting(exe));
+        // 一直没看的那条，后面又来了很多别的提醒，也还认得
+        open(&[10, 20]);
+        local("微信", &who(20), true);
+        for _ in 0..40 { local("微信", &who(10), true); }
+        assert_eq!(pids(), [20, 10]);
+        // 旧横幅和已经生成的点击动作都不依赖最近 32 条提醒的缓存。
+        assert!(matches!(toast.act(), crate::popup::Act::NoteOpen(id, _, 10) if id == first));
+        for p in [10, 20] { seen(&who(p)); }
+        ICONS.lock().unwrap().clear();
+    }
+
+    /// 两个微信几乎同时来消息：要合并的是同一个连着闪的两次，不能把另一个的也并掉
+    #[test]
+    fn copies_do_not_swallow_each_other() {
+        use crate::tray::{Icon, Seat, ICONS};
+        let _one = crate::tray::tests::ONE.lock().unwrap();
+        let exe = r"C:\DeskGlazeTest\Twins\Weixin.exe";
+        let who = |pid| Who { exe: exe.into(), pid };
+        *ICONS.lock().unwrap() = [10, 20].map(|pid| Icon { exe: exe.into(), seat: Seat { pid, ..Default::default() }, ..Default::default() }).into();
+        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (n.pid, n.is_preview(), n.id)).collect::<Vec<_>>();
+        let kinds = || left().iter().map(|x| (x.0, x.1)).collect::<Vec<_>>();
+        for p in [10, 20] { local("微信", &who(p), true); }
+        assert_eq!(kinds(), [(10, false), (20, false)]);
+        let was = left();
+        for p in [10, 20] { local("微信", &who(p), true); }
+        assert_eq!(left(), was);
+        // 读到正文时只换掉它自己的那条，正文碰巧一样也各记各的
+        let text = || Some(("小明".to_string(), "在吗".to_string()));
+        put_local("微信", &who(10), true, text());
+        assert_eq!(kinds(), [(20, false), (10, true)]);
+        put_local("微信", &who(20), true, text());
+        assert_eq!(kinds(), [(10, true), (20, true)]);
+        seen(&who(10));
+        assert_eq!([waiting_for(&who(10)), waiting_for(&who(20)), waiting(exe)], [false, true, true]);
+        // 不管哪一份的，一起清
+        seen(&who(0));
+        assert!(!waiting(exe) && !waiting_for(&who(20)));
+        ICONS.lock().unwrap().clear();
     }
 
     #[test]

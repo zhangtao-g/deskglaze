@@ -56,7 +56,7 @@ pub fn refresh(ui: HWND) {
             let same = if now == 0 { s.at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) } else { now == s.stamp };
             if s.pins.is_some() && same { s.busy = false; return; }
         }
-        let got = crate::helper::ask(&["--start-pins"]).and_then(|s| unpack(&s)).map(|x| x.1);
+        let got = crate::helper::start_pins().and_then(|s| unpack(&s)).map(|x| x.1);
         let mut s = STATE.lock().unwrap();
         (s.busy, s.failed, s.at) = (false, got.is_none(), Some(Instant::now()));
         if let Some(v) = got {

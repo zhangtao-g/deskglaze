@@ -15,15 +15,16 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
+use windows::Win32::UI::TextServices::{ITfLangBarItemMgr, ITfLangBarItemButton, CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const DEVICE_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
 
-fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> {
+fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> { reg_dword(HKEY_CURRENT_USER, k, v) }
+fn reg_dword(root: HKEY, k: PCWSTR, v: PCWSTR) -> Option<u32> {
     let (mut x, mut n) = (0u32, 4u32);
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
+    unsafe { RegGetValueW(root, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
 }
 /// Windows「设置 → 辅助功能 → 文本大小」，1 是没改过
 pub fn text_scale() -> f32 { reg_dw(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor")).unwrap_or(100).clamp(100, 225) as f32 / 100.0 }
@@ -92,6 +93,7 @@ fn watch_key(ui: HWND, key: PCWSTR) {
             let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_STATUS), LPARAM(0));
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
+        let _ = RegCloseKey(k);
     });
 }
 
@@ -109,24 +111,28 @@ impl IAudioEndpointVolumeCallback_Impl for VolCb_Impl {
 #[implement(IMMNotificationClient)]
 struct DevCb(isize);
 impl IMMNotificationClient_Impl for DevCb_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { Ok(()) }
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, r: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed);
         if r == eConsole { unsafe { let _ = PostMessageW(Some(HWND(self.0 as _)), crate::WM_NOTE, WPARAM(crate::NOTE_AUDIODEV), LPARAM(0)); } }
         Ok(())
     }
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> { Ok(()) }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
 }
 
-pub struct Audio { en: IMMDeviceEnumerator, ep: Option<IAudioEndpointVolume>, meter: std::cell::OnceCell<Option<IAudioMeterInformation>>, cb: IAudioEndpointVolumeCallback, _dev: IMMNotificationClient }
+/// 声音设备变过了，记下的清单要重新问
+static OUTS_OLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+type Outs = Vec<(String, String, bool)>;
+pub struct Audio { /** 记下的输出设备：控制中心每一帧都要用 */ outs: std::cell::RefCell<Outs>, en: IMMDeviceEnumerator, ep: Option<IAudioEndpointVolume>, meter: std::cell::OnceCell<Option<IAudioMeterInformation>>, cb: IAudioEndpointVolumeCallback, _dev: IMMNotificationClient }
 
 impl Audio {
     pub fn new(ui: HWND) -> Option<Audio> {
         let en = enumerator()?;
         let dev: IMMNotificationClient = DevCb(ui.0 as isize).into();
         unsafe { let _ = en.RegisterEndpointNotificationCallback(&dev); }
-        let mut a = Audio { en, ep: None, meter: Default::default(), cb: VolCb(ui.0 as isize).into(), _dev: dev };
+        let mut a = Audio { outs: Default::default(), en, ep: None, meter: Default::default(), cb: VolCb(ui.0 as isize).into(), _dev: dev };
         a.rebind();
         Some(a)
     }
@@ -159,8 +165,12 @@ impl Audio {
     pub fn mute(&self, m: bool) {
         if let Some(e) = &self.ep { unsafe { let _ = e.SetMute(m, std::ptr::null()); } }
     }
-    /// 输出设备：(id, 名称, 是否默认)
-    pub fn outputs(&self) -> Vec<(String, String, bool)> {
+    /// 输出设备：(id, 名称, 是否默认)。设备有变化才重新问系统
+    pub fn outputs(&self) -> Outs {
+        if OUTS_OLD.swap(false, std::sync::atomic::Ordering::Relaxed) || self.outs.borrow().is_empty() { *self.outs.borrow_mut() = self.ask_outputs(); }
+        self.outs.borrow().clone()
+    }
+    fn ask_outputs(&self) -> Outs {
         let mut v = vec![];
         unsafe {
             let id = |d: &IMMDevice| d.GetId().ok().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s });
@@ -191,14 +201,28 @@ unsafe trait IPolicyConfig: IUnknown {
     fn m6(&self) -> HRESULT; fn m7(&self) -> HRESULT; fn m8(&self) -> HRESULT; fn m9(&self) -> HRESULT; fn m10(&self) -> HRESULT;
     fn set_default(&self, id: PCWSTR, role: ERole) -> HRESULT;
 }
-pub fn set_output(id: &str) {
+/// 默认麦克风的系统静音：给了值就先设上，返回现在是不是静音。没有麦克风时返回 None
+pub fn mic_mute(set: Option<bool>) -> Option<bool> {
+    unsafe {
+        let e: IAudioEndpointVolume = enumerator()?.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?.Activate(CLSCTX_ALL, None).ok()?;
+        if let Some(m) = set { e.SetMute(m, std::ptr::null()).ok()?; }
+        Some(e.GetMute().ok()?.as_bool())
+    }
+}
+/// 麦克风是我们静音的：用完、退出时要还原
+pub static MIC_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 返回有没有真的还原
+pub fn mic_restore() -> bool { MIC_OURS.swap(false, std::sync::atomic::Ordering::Relaxed) && mic_mute(Some(false)) == Some(false) }
+/// 返回系统是否接受
+pub fn set_output(id: &str) -> bool {
     const CLSID: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     unsafe {
         if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&CLSID, None, CLSCTX_ALL) {
             let s = HSTRING::from(id);
-            for r in [eConsole, eMultimedia, eCommunications] { let _ = p.set_default(PCWSTR(s.as_ptr()), r); }
+            return [eConsole, eMultimedia, eCommunications].map(|r| p.set_default(PCWSTR(s.as_ptr()), r).is_ok())[0];
         }
     }
+    false
 }
 
 // ---------- 亮度（内置屏） ----------
@@ -219,7 +243,19 @@ pub fn brightness() -> Option<f32> {
         (n == 3).then(|| if on_ac() { b[1] } else { b[2] } as f32 / 100.0)
     })
 }
+/// 拖滑块时一串过来：在后台设，来不及的只设最后一个，不让界面等屏幕驱动
 pub fn set_brightness(v: f32) {
+    static WANT: std::sync::Mutex<(Option<f32>, bool)> = std::sync::Mutex::new((None, false));
+    let mut w = WANT.lock().unwrap();
+    w.0 = Some(v);
+    if std::mem::replace(&mut w.1, true) { return; }
+    drop(w);
+    std::thread::spawn(|| loop {
+        let v = { let mut w = WANT.lock().unwrap(); match w.0.take() { Some(v) => v, None => { w.1 = false; return; } } };
+        put_brightness(v);
+    });
+}
+fn put_brightness(v: f32) {
     let p = (v.clamp(0.01, 1.0) * 100.0).round() as u8;
     lcd(|h| unsafe {
         let b = [3u8, p, p];
@@ -409,16 +445,42 @@ pub struct Media { pub title: String, pub artist: String, pub playing: bool }
 fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
 }
+/// 系统当前媒体会话是否属于这个窗口的应用：发全局媒体键兜底前确认，避免误控别的播放器
+pub fn current_media_for(exe: &str, aumid: &str) -> bool {
+    let Some(s) = session() else { return false };
+    let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
+    crate::popup::media_win_matches(&app, exe, aumid) || crate::tasks::aumid_exe(&app).is_some_and(|p| p.eq_ignore_ascii_case(exe))
+}
 pub fn media() -> Option<Media> {
-    let s = session()?;
-    let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-    let m = Media { title: p.Title().unwrap_or_default().to_string(), artist: p.Artist().unwrap_or_default().to_string(), playing };
+    let s = crate::media::session().or_else(session)?;
+    // 什么都没报过的应用，这里会直接失败
+    let p = s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok());
+    let (mut title, artist) = p.map(|p| (p.Title().unwrap_or_default().to_string(), p.Artist().unwrap_or_default().to_string())).unwrap_or_default();
+    let state = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok();
+    let playing = state == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    // 直播一类的应用不报标题，用应用名
+    if title.is_empty() && (playing || state == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused)) {
+        title = crate::media::label(&s.SourceAppUserModelId().unwrap_or_default().to_string());
+    }
+    let m = Media { title, artist, playing };
     (!m.title.is_empty()).then_some(m)
 }
+/// 发送系统媒体键：0 上一首 1 播放/暂停 2 下一首
+pub fn media_key(c: u8) {
+    let vk = match c { 0 => VK_MEDIA_PREV_TRACK, 1 => VK_MEDIA_PLAY_PAUSE, _ => VK_MEDIA_NEXT_TRACK };
+    let mk = |up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+    unsafe { SendInput(&[mk(false), mk(true)], size_of::<INPUT>() as i32); }
+}
 pub fn media_cmd(c: u8) {
-    let Some(s) = session() else { return };
-    let _ = match c { 0 => s.TrySkipPreviousAsync(), 1 => s.TryTogglePlayPauseAsync(), _ => s.TrySkipNextAsync() }.and_then(|o| o.join());
+    let Some(s) = crate::media::session().or_else(session) else {
+        if c != 1 { media_key(c); }
+        return;
+    };
+    // 灵动岛选择的播放会话可能不是系统默认会话。仅同一应用可回退到全局媒体键。
+    if !crate::media::command(&s, c) {
+        let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
+        if !app.is_empty() && current_media_for(&app, &app) { media_key(c); }
+    }
 }
 
 // ---------- 输入法 ----------
@@ -426,6 +488,110 @@ pub fn media_cmd(c: u8) {
 /// 正在用的输入法：语言、输入法、它的哪一种方案。键盘布局和老式（IMM）输入法没有后两项，用 hkl 区分
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID, hkl: u32 }
+
+impl Tip {
+    // Windows 简体中文的默认键盘配置。五笔等其他方案可共用同一服务。
+    pub fn ms_pinyin(self) -> bool {
+        self.clsid == GUID::from_u128(0x81d4e9c9_1d3b_41bc_9e6c_4b40bf79e35e)
+            && self.profile == GUID::from_u128(0xfa550b04_5ad7_411f_a5ac_ca038ec515d7)
+    }
+}
+
+fn active_tip() -> Option<Tip> {
+    unsafe {
+        let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut p = TF_INPUTPROCESSORPROFILE::default();
+        m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
+        let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
+        Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() }, hkl: if tip { 0 } else { p.hkl.0 as usize as u32 } })
+    }
+}
+
+fn ime_button(items: &ITfLangBarItemMgr, tip: Tip) -> Option<(ITfLangBarItemButton, u32)> {
+    use windows::Win32::UI::TextServices::{GUID_LBI_INPUTMODE, ITfLangBarItem, TF_LANGBARITEMINFO, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_BTN_MENU, TF_LBI_STYLE_BTN_TOGGLE, TF_LBI_STYLE_SHOWNINTRAY};
+    unsafe {
+        let read = |item: ITfLangBarItem| {
+            let mut info = TF_LANGBARITEMINFO::default();
+            item.GetInfo(&mut info).ok()?;
+            if info.clsidService != tip.clsid { return None; }
+            Some((item.cast::<ITfLangBarItemButton>().ok()?, info.dwStyle))
+        };
+        let mode = items.GetItem(&GUID_LBI_INPUTMODE).ok().and_then(read);
+        if mode.as_ref().is_some_and(|(_, style)| style & (TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_TOGGLE) != 0) {
+            return mode;
+        }
+        // Some providers register their tray button under a private GUID.
+        // Match the active service, preferring its menu to an ordinary button.
+        let list = items.EnumItems().ok()?;
+        let mut tray = None;
+        for _ in 0..64 {
+            let (mut item, mut count) = ([None], 0);
+            if list.Next(&mut item, &mut count).is_err() || count == 0 { break; }
+            let Some((button, style)) = item[0].take().and_then(read) else { continue };
+            if style & TF_LBI_STYLE_BTN_MENU != 0 { return Some((button, style)); }
+            if style & TF_LBI_STYLE_SHOWNINTRAY != 0 && style & (TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_TOGGLE) != 0 {
+                tray.get_or_insert((button, style));
+            }
+        }
+        tray
+    }
+}
+
+/// 部分前台程序不允许跨线程取语言栏（E_FAIL）。用本线程的 TSF 服务时必须核对方案，
+/// 避免按窗口使用不同输入法时打开别的输入法。回调结束后再停用本线程的服务。
+fn with_ime_button(tid: u32, tip: Tip, mut click: impl FnMut(&ITfLangBarItemButton, u32) -> Option<()>) -> Option<()> {
+    use windows::Win32::UI::TextServices::{CLSID_TF_LangBarMgr, ITfLangBarMgr, CLSID_TF_ThreadMgr, ITfThreadMgr};
+    unsafe {
+        let remote = (|| {
+            let mgr: ITfLangBarMgr = CoCreateInstance(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER).ok()?;
+            let (mut items, mut actual) = (None, 0);
+            mgr.GetThreadLangBarItemMgr(tid, &mut items, &mut actual).ok()?;
+            ime_button(&items?, tip)
+        })();
+        if let Some((button, style)) = remote {
+            if click(&button, style).is_some() { return Some(()); }
+        }
+        let tm: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).ok()?;
+        tm.Activate().ok()?;
+        let result = (|| {
+            if active_tip()? != tip { return None; }
+            let items = tm.cast::<ITfLangBarItemMgr>().ok()?;
+            let (button, style) = ime_button(&items, tip)?;
+            click(&button, style)
+        })();
+        let _ = tm.Deactivate();
+        result
+    }
+}
+
+/// 第三方输入法可能同步弹出菜单，避免阻塞界面。
+pub fn ime_context(bar: isize, fg: isize, tip: Option<Tip>, pt: POINT, area: RECT) {
+    use windows::Win32::UI::TextServices::{TF_LBI_CLK_RIGHT, TF_LBI_STYLE_BTN_MENU, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_BTN_TOGGLE};
+    let fallback = move || unsafe { let _ = PostMessageW(Some(HWND(bar as _)), crate::WM_IME_FALLBACK, WPARAM(0), LPARAM(0)); };
+    let Some(tip) = tip.filter(|t| t.clsid != GUID::zeroed()) else { return fallback() };
+    if std::thread::Builder::new().spawn(move || unsafe {
+        let fg = HWND(fg as _);
+        if fg.0.is_null() || !tip_fits(&tip, fg) { return fallback(); }
+        let tid = GetWindowThreadProcessId(focus_of(fg), None);
+        if tid == 0 || CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return fallback(); }
+        const WETYPE: GUID = GUID::from_u128(0x86598fb9_66a2_463e_b9c2_aeb906d477ad);
+        let mut place_menu = false;
+        let shown = with_ime_button(tid, tip, |button, style| {
+            // WeType owns its own popup. For menu providers such as Weasel,
+            // OnClick can return S_OK without a focused TSF context or any UI.
+            if style & TF_LBI_STYLE_BTN_MENU != 0 && tip.clsid != WETYPE
+                && crate::ime_menu::show(button, pt).is_some() { return Some(()); }
+            if style & (TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_TOGGLE) == 0 { return None; }
+            place_menu = tip.clsid == WETYPE && crate::flyout::wetype_menu().is_none();
+            button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok()
+        });
+        CoUninitialize();
+        if shown.is_none() { return fallback(); }
+        if place_menu {
+            crate::flyout::place_wetype_menu(area, windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(bar as _)));
+        }
+    }).is_err() { fallback(); }
+}
 
 /// 整个桌面当前的输入法。
 /// 系统按线程记着这个值，线程第一次问过之后，别处按 Win+空格 换了它也不更新；
@@ -436,13 +602,7 @@ pub fn tip() -> Option<Tip> {
     if unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, Some(&mut own as *mut _ as _), Default::default()) }.is_ok() && own.as_bool() { return None; }
     std::thread::Builder::new().stack_size(256 * 1024).spawn(|| unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-        let r = (|| {
-            let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
-            let mut p = TF_INPUTPROCESSORPROFILE::default();
-            m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
-            let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
-            Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() }, hkl: if tip { 0 } else { p.hkl.0 as usize as u32 } })
-        })();
+        let r = active_tip();
         CoUninitialize();
         r
     }).ok()?.join().ok()?
@@ -484,6 +644,50 @@ pub fn tip_name(t: &Tip) -> String {
     };
     short_ime(&full.unwrap_or_default())
 }
+/// 查到的输入状态。tip 只在问了的时候有
+pub struct ImeNow { pub fg: isize, pub tip: Option<Option<Tip>>, pub file: (String, String), pub fits: bool, /** 空：这次没问，沿用原来的 */ pub ime: Option<String> }
+/// 真正的前台是不是我们自己的窗口。App::fg 记的是最近的别的程序，不能拿来判断
+pub fn ours_front() -> bool {
+    let mut p = 0;
+    unsafe { GetWindowThreadProcessId(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), Some(&mut p)); }
+    p == std::process::id()
+}
+/// 界面最近一次走动画是什么时候（GetTickCount64）
+pub static MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 画面停下来多少毫秒了
+pub fn moved_ago() -> u64 { unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }.saturating_sub(MOVED.load(std::sync::atomic::Ordering::Relaxed)) }
+/// 焦点在我们自己的窗口（应用面板、设置）里时，答话的是界面线程上的输入法组件，慢的要近百毫秒：画面正动着就先不问
+fn ime_waits() -> bool {
+    ours_front() && moved_ago() < 400
+}
+static IME: std::sync::Mutex<Option<ImeNow>> = std::sync::Mutex::new(None);
+pub fn ime_now() -> Option<ImeNow> { IME.lock().unwrap().take() }
+/// 后台查输入法：要等前台应用回答，它忙的时候会拖上百毫秒，不能占着界面线程
+pub struct ImeAsk(std::sync::mpsc::Sender<(isize, bool)>);
+impl ImeAsk {
+    pub fn new(ui: isize) -> ImeAsk {
+        let (tx, rx) = std::sync::mpsc::channel::<(isize, bool)>();
+        let _ = std::thread::Builder::new().name("ime".into()).spawn(move || {
+            let (mut tip, mut file) = (None, <(String, String)>::default());
+            while let Ok((mut fg, mut ask)) = rx.recv() {
+                // 积压的只看最后一次；其中有要问是哪个输入法的，就一起问
+                while let Ok(n) = rx.try_recv() { fg = n.0; ask |= n.1; }
+                let h = HWND(fg as _);
+                let wait = ime_waits();
+                if ask && !wait {
+                    let t = self::tip();
+                    if t != tip { file = t.map(|t| (tip_icon(&t), tip_name(&t))).unwrap_or_default(); tip = t; }
+                }
+                let now = ImeNow { fg, tip: (ask && !wait).then_some(tip), file: file.clone(), fits: tip.is_some_and(|t| tip_fits(&t, h)), ime: (!wait).then(|| ime(h)) };
+                *IME.lock().unwrap() = Some(now);
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_IME), LPARAM(0)); }
+            }
+        });
+        ImeAsk(tx)
+    }
+    pub fn ask(&self, fg: isize, tip: bool) { let _ = self.0.send((fg, tip)); }
+}
+
 /// 去掉「中文(简体) - 」「输入法」「Microsoft」这些不用来区分的字，最多留 5 个汉字宽
 fn short_ime(s: &str) -> String {
     let all = s.rsplit(" - ").next().unwrap_or(s).trim();
@@ -549,7 +753,7 @@ pub fn ime(fg: HWND) -> String {
 
 /// 「ctrl+alt+t」→ (修饰键, 虚拟键码)。除 F1-F24 外必须带修饰键；单独的「win」见 winkey.rs
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
-    if s.trim().eq_ignore_ascii_case("win") { return Some((MOD_WIN.0, crate::winkey::TAP.0 as u32)); }
+    if s.trim().eq_ignore_ascii_case("win") { return Some((0, crate::winkey::TAP.0 as u32)); }
     let (mut m, mut k) = (0, None);
     for p in s.to_lowercase().split('+').map(str::trim) {
         match p {
@@ -608,21 +812,60 @@ unsafe fn shutdown_privilege() {
     }
     let _ = CloseHandle(t);
 }
+// 策略启用时强制快速启动，未配置或禁用时遵循电源选项。休眠文件也可能是精简版。
+fn fast_start() -> bool {
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    if !unsafe { GetPwrCapabilities(&mut c) } || !c.Hiberboot || !c.HiberFilePresent { return false; }
+    let enabled = |k| reg_dword(HKEY_LOCAL_MACHINE, k, w!("HiberbootEnabled")) == Some(1);
+    enabled(w!("SOFTWARE\\Policies\\Microsoft\\Windows\\System")) ||
+        enabled(w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power"))
+}
+fn shutdown_args(arg: &'static str, hybrid: bool) -> &'static [&'static str] {
+    match arg {
+        "/l" => &["/l"],
+        "/s" if hybrid => &["/s", "/hybrid", "/t", "0"],
+        "/s" => &["/s", "/t", "0"],
+        "/r" => &["/r", "/t", "0"],
+        _ => &[],
+    }
+}
 /// 走系统自带 shutdown.exe：正常关闭流程，应用仍可提示保存
 pub fn shutdown(arg: &'static str) {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new("shutdown.exe");
-    c.arg(arg);
-    if arg != "/l" { c.args(["/t", "0"]); }
+    c.args(shutdown_args(arg, arg == "/s" && fast_start()));
     let _ = c.creation_flags(0x0800_0000).spawn();
 }
 
 #[allow(dead_code)]
 fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as Interface>::IID; None }
 
+/// Windows 子系统的测试程序没有可继承的控制台，单独重定向输出仍可能弹出终端。
+#[cfg(test)]
+pub(crate) fn test_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    cmd
+}
+
+/// 保留真实可见窗口的绘制和消息处理，放在所有显示器左边。
+#[cfg(test)]
+pub(crate) fn test_window_x() -> i32 {
+    unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) - 1024 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{nic_ok, nics, octets, parse_hotkey};
+    #[test]
+    fn power_commands() {
+        use super::shutdown_args;
+        assert_eq!(shutdown_args("/s", true), ["/s", "/hybrid", "/t", "0"]);
+        assert_eq!(shutdown_args("/s", false), ["/s", "/t", "0"]);
+        assert_eq!(shutdown_args("/r", true), ["/r", "/t", "0"]);
+        assert_eq!(shutdown_args("/l", true), ["/l"]);
+    }
     #[test]
     fn adapters() {
         assert!(nic_ok("以太网", 6, 5, 2) && nic_ok("WLAN", 71, 5, 1) && nic_ok("wg0", 53, 0, 1));
@@ -641,14 +884,34 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl + Alt + T"), Some((3, 0x54)));
         assert_eq!(parse_hotkey("alt+space"), Some((1, 0x20)));
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
-        assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((8, 0xE8)), Some((8, 0x45))));
+        assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((0, 0xE8)), Some((8, 0x45))));
         for bad in ["t", "ctrl", "ctrl+t+y", "ctrl+f99", "", "ctrl+啊"] { assert_eq!(parse_hotkey(bad), None, "{bad}"); }
     }
 }
 
 #[cfg(test)]
 mod tip_tests {
+    #[test]
+    fn only_pinyin_hides_the_provider_icon_by_default() {
+        let t = Tip { lang: 0x804, clsid: GUID::from_u128(0x81d4e9c9_1d3b_41bc_9e6c_4b40bf79e35e),
+            profile: GUID::from_u128(0xfa550b04_5ad7_411f_a5ac_ca038ec515d7), hkl: 0 };
+        assert!(t.ms_pinyin());
+        assert!(!Tip { profile: GUID::zeroed(), ..t }.ms_pinyin());
+        assert!(!Tip { clsid: GUID::zeroed(), ..t }.ms_pinyin());
+    }
     use super::*;
+    #[test]
+    #[ignore = "需要当前桌面已启用支持模式按钮的 TSF 输入法，只查询按钮，不触发点击"]
+    fn ime_active_mode_button() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+            let tip = active_tip().expect("active input profile");
+            let tid = GetWindowThreadProcessId(focus_of(GetForegroundWindow()), None);
+            let found = with_ime_button(tid, tip, |_, _| Some(()));
+            CoUninitialize();
+            assert!(found.is_some(), "no matching mode button for {tip:?}");
+        }
+    }
     #[test]
     fn ime_names_are_short() {
         for (a, b) in [("搜狗拼音输入法", "搜狗拼音"), ("微信输入法", "微信"), ("中文(简体) - 极品五笔输入法 2019", "极品五笔"), ("Microsoft Pinyin", "Pinyin"), ("微软拼音", "微软拼音"), ("Microsoft IME", "Microsoft"), ("输入法", "输入法"), ("", "")] {

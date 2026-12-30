@@ -15,7 +15,7 @@ use std::time::Duration;
 const BIG: usize = 24 << 20;
 /// 一个插件解压后总共最多多少；单个文件不另外限制
 const TOTAL: usize = 20 << 20;
-const PERMS: [&str; 7] = ["net", "run", "window", "media", "layer", "layout", "ipc"];
+const PERMS: &[&str] = plugin::PERMISSIONS;
 const CAPS: [&str; 9] = ["js", "run", "external-open", "control", "replaces", "search", "theme", "slot", "icons"];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -23,10 +23,10 @@ pub struct StoreDoc { top: Option<String>, /** 精选，按先后 */ #[serde(def
 #[derive(Clone, Debug, Deserialize)]
 struct Category { name: String, en: String }
 #[derive(Clone, Debug, Deserialize)]
-pub struct Item { id: String, category: String, author: String, name: BTreeMap<String, String>, desc: BTreeMap<String, String>, releases: Vec<Release> }
+pub struct Item { id: String, category: String, author: String, name: BTreeMap<String, String>, desc: BTreeMap<String, String>, #[serde(default)] about: BTreeMap<String, Vec<String>>, #[serde(default)] notes: BTreeMap<String, Vec<String>>, releases: Vec<Release> }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Release { version: Option<String>, source: Source, api: u32, min_app: Option<String>, permissions: Vec<String>, capabilities: Vec<String>, package: Asset, files: Vec<Asset>, icon: Option<Asset>, preview: Option<Asset> }
+struct Release { version: Option<String>, source: Source, api: u32, min_app: Option<String>, permissions: Vec<String>, capabilities: Vec<String>, #[serde(default)] news: BTreeMap<String, Vec<String>>, package: Asset, files: Vec<Asset>, icon: Option<Asset>, preview: Option<Asset> }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Source { /** 老插件：插件仓库里固定的提交 */ Legacy { repo: String, #[serde(rename = "ref")] at: String }, /** 作者自己仓库的发布 */ GithubRelease { repo: String, tag: String } }
@@ -93,8 +93,8 @@ impl Pick {
 }
 /// 能运行别的程序，等于什么都能做
 pub fn risky(e: &Entry) -> bool { e.run || e.perms.iter().any(|p| p == "run") || e.pick.as_ref().is_some_and(|p| p.caps.iter().any(|c| c == "external-open")) }
-/// 主人确认的是哪一份：插件、包、权限有一样变了就要重新确认
-pub fn key(e: &Entry) -> String { format!("{} {} {:?} {:?} {:?}", e.id, e.pick.as_ref().map_or("", |p| &p.pack.sha), e.perms, e.pick.as_ref().map(|p| &p.caps), e.have) }
+/// 主人确认的是哪一份：插件、包、权限、能力和新增权限有一样变了就要重新确认
+pub fn key(e: &Entry) -> String { format!("{} {} {:?} {:?} {:?} {:?}", e.id, e.pick.as_ref().map_or("", |p| &p.pack.sha), e.perms, e.pick.as_ref().map(|p| &p.caps), e.pick.as_ref().map(|p| &p.more), e.have) }
 /// 点了安装还要再确认一次：会运行程序、多要了权限、会盖掉主人改过的
 pub fn doubt(e: &Entry) -> bool { e.pick.as_ref().is_some_and(|p| risky(e) || e.have == Have::Edited || !p.more.is_empty()) }
 
@@ -107,9 +107,24 @@ impl StoreDoc {
             // 照发布时排的先后，第一个能用的；都不能用就列出最新的，说明要更新程序
             let r = p.releases.iter().filter(good).find(|r| r.fits()).or_else(|| p.releases.iter().find(good))?;
             let say = |m: &BTreeMap<String, String>, n: usize| m.get(code).or(m.get("zh")).map(|s| s.chars().filter(|c| !c.is_control()).take(n).collect()).unwrap_or_else(|| p.id.clone());
+            let clean_vec = |v: &[String], max_lines: usize, max_chars: usize| -> Vec<String> {
+                v.iter()
+                    .map(|s| s.chars().filter(|c| !c.is_control()).take(max_chars).collect::<String>())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(max_lines)
+                    .collect()
+            };
+            let say_list = |m: &BTreeMap<String, Vec<String>>, max_lines: usize, max_chars: usize| -> Vec<String> {
+                if let Some(v) = m.get(code) {
+                    let out = clean_vec(v, max_lines, max_chars);
+                    if !out.is_empty() { return out; }
+                }
+                m.get("zh").map(|v| clean_vec(v, max_lines, max_chars)).unwrap_or_default()
+            };
             Some(Entry {
-                id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 100), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
-                run: r.capabilities.iter().any(|c| c == "run"), version: plugin::ver(r.version.as_deref().unwrap_or("")), api: r.api, old: !r.fits(),
+                id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 400), about: say_list(&p.about, 8, 400), notes: say_list(&p.notes, 6, 320), news: say_list(&r.news, 6, 320), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
+                run: r.capabilities.iter().any(|c| c == "run"), version: plugin::ver(r.version.as_deref().unwrap_or("")), version_key: plugin::ver_key(r.version.as_deref().unwrap_or("")), api: r.api, old: !r.fits(),
                 best: self.featured.iter().position(|x| *x == p.id), installs: self.installs.get(&p.id).copied().unwrap_or(0), touched: false, perms: plugin::perms(&r.permissions.join(",")), files: r.files.iter().map(Asset::file).collect(), icon: picture(&r.icon), preview: picture(&r.preview), have: Have::No,
                 pick: Some(Pick { source: r.source.clone(), pack: r.package.file(), caps: r.capabilities.clone(), more: vec![] }),
             })
@@ -127,6 +142,9 @@ impl StoreDoc {
     /// 目录里还有没有这一份，没有被撤销
     fn offers(&self, e: &Entry, p: &Pick) -> bool { self.bad(&e.id, &p.pack.sha).is_none() && self.plugins.iter().any(|x| x.id == e.id && x.releases.iter().any(|r| r.package.sha256 == p.pack.sha)) }
 }
+
+#[path = "olds.rs"]
+pub mod olds;
 
 // ---------- 收据 ----------
 
@@ -155,7 +173,15 @@ pub fn compare(root: &Path, e: &mut Entry) -> Have {
     let slip = receipt(root, &e.id);
     // 有收据却对不上：装好以后主人改过。没有收据的多半是有收据以前装的旧版，说不准
     let known = slip.is_some();
-    let Some(r) = slip.filter(|r| r.intact(root)) else { e.touched = known; return Have::Edited };
+    let Some(r) = slip.filter(|r| r.intact(root)) else {
+        // No trustworthy permission history. Show all requested permissions
+        // alongside the overwrite warning, including for pre-receipt installs.
+        if let Some(p) = &mut e.pick {
+            p.more = e.perms.iter().chain(p.caps.iter().filter(|x| *x != "js")).cloned().collect();
+        }
+        e.touched = known;
+        return Have::Edited;
+    };
     if let Some(p) = &mut e.pick { p.more = e.perms.iter().filter(|x| !r.permissions.contains(x)).chain(p.caps.iter().filter(|x| *x != "js" && !r.capabilities.contains(x))).cloned().collect(); }
     let v = crate::update::ver;
     // 目录退回到旧版本时不跟着降级；被撤销的由调用者放行
@@ -237,6 +263,8 @@ fn place(root: &Path, mut r: Receipt, files: &Files) -> Result<(), String> {
     put().map_err(clean)?;
     let had = dst.exists();
     r.backup = had.then(|| name.clone());
+    // 收据马上要换成新的，先把换下来那个的留一份
+    let was = receipt(root, &r.id);
     let job = jobs(root).join(format!("{}.json", r.id));
     dist::write(&job, &serde_json::to_vec(&Job { stage: name, receipt: r.clone() }).map_err(|e| e.to_string())?).map_err(clean)?;
     let done = (|| {
@@ -250,6 +278,7 @@ fn place(root: &Path, mut r: Receipt, files: &Files) -> Result<(), String> {
         let _ = std::fs::remove_file(&job);
         return Err(clean(x));
     }
+    if let Some(n) = &r.backup { olds::note(root, n, was); }
     // 收据没写成的也留着记录，下次启动时补上
     save(root, &r).map_err(io)?;
     let _ = std::fs::remove_file(&job);
@@ -281,6 +310,7 @@ fn back(root: &Path, id: &str) -> Result<(), String> {
     let aside = old.join(format!("{id}-back-{}", dist::now()));
     if dst.exists() { mv(&dst, &aside).map_err(io)?; }
     if let Some(f) = from { if let Err(x) = mv(&f, &dst) { let _ = mv(&aside, &dst); return Err(io(x)); } }
+    olds::note(root, &aside.file_name().unwrap_or_default().to_string_lossy(), Some(r.clone()));
     std::fs::remove_file(slip(root, id)).map_err(io)
 }
 /// --restore-plugin 插件：不联网，先列出会改动哪些文件，主人确认了才做
@@ -340,6 +370,27 @@ mod tests {
         assert_eq!((e.best, e.installs), (None, 0));
         let e = doc(|v| { v["featured"] = json!(["x", "js-clock"]); v["installs"] = json!({ "js-clock": 42 }); }).list("zh").remove(0);
         assert_eq!((e.best, e.installs), (Some(1), 42));
+        // 多段简介、作者备注与按版本绑定的更新说明；新版不兼容回退旧版时，news 精确对齐选中版本
+        let rich = doc(|v| {
+            v["plugins"][0]["about"] = json!({ "zh": ["第一段简介", "第二段简介"], "en": ["Intro 1", "Intro 2"] });
+            v["plugins"][0]["notes"] = json!({ "zh": ["作者备注"], "en": ["   "] });
+            let mut hi = v["plugins"][0]["releases"][0].clone();
+            hi["version"] = json!("2.0.0");
+            hi["api"] = json!(99);
+            hi["package"]["sha256"] = json!("e".repeat(64));
+            hi["news"] = json!({ "zh": ["未来大版本更新"] });
+            let mut old = v["plugins"][0]["releases"][0].clone();
+            old["news"] = json!({ "zh": ["1.0 初始版本"], "en": ["1.0 initial"] });
+            v["plugins"][0]["releases"] = json!([hi, old]);
+        });
+        let ez = rich.list("zh").remove(0);
+        assert_eq!(ez.about, vec!["第一段简介", "第二段简介"]);
+        assert_eq!(ez.notes, vec!["作者备注"]);
+        assert_eq!(ez.news, vec!["1.0 初始版本"]);
+        let ee = rich.list("en").remove(0);
+        assert_eq!(ee.about, vec!["Intro 1", "Intro 2"]);
+        assert_eq!(ee.notes, vec!["作者备注"], "空白 en 列表应回退 zh");
+        assert_eq!(ee.news, vec!["1.0 initial"]);
     }
     #[test]
     fn choosing() {
@@ -401,6 +452,40 @@ mod tests {
         let p = doc(|_| {}).list("zh").remove(0).pick.unwrap();
         assert_eq!((p.links("js-clock", &p.pack.name, 1, "").len(), p.links("js-clock", "icon.png", 1, "").len()), (1, 3));
     }
+    #[test]
+    fn island_upgrade_requires_permission_and_keeps_old_files() {
+        for with_receipt in [true,false] {
+            let root = room(if with_receipt {"isle-old"} else {"isle-unknown"});
+            let old = vec![file("plugin.ini","name=Island\nplace=island\nflash_idle={@idle}\nset=idle | Idle | switch 1")];
+            let new = vec![file("plugin.ini","name=Island\napi=10\nprovides=island-host\npermissions=island,media\njs=main.js"),file("main.js","// provider")];
+            let mut e = entry("1.1.0", &new);
+            e.id = "island".into();
+            e.api = 10;
+            e.perms = vec!["island".into(), "media".into()];
+            let mut prev = entry("1.0.0",&old);
+            prev.id = e.id.clone();
+            prev.perms.clear();
+            if with_receipt { put(&root,&prev,&old).unwrap(); } else {
+                std::fs::create_dir_all(home(&root,&e.id)).unwrap();
+                std::fs::write(home(&root,&e.id).join("plugin.ini"), &old[0].1).unwrap();
+            }
+            let settings = "plugin=island\nset=island|idle|1\nset=island|:order|calendar,clock\nset=island|shape|1\n";
+            std::fs::write(root.join("config.ini"), settings).unwrap();
+            assert_eq!(have(&root,&mut e), if with_receipt {Have::Differs} else {Have::Edited});
+            assert!(e.newer("") && doubt(&e));
+            assert!(e.pick.as_ref().unwrap().more.contains(&"media".to_string()));
+            assert!(!home(&root,&e.id).join("main.js").exists());
+            put(&root,&e,&new).unwrap();
+            assert_eq!(have(&root,&mut e),Have::Same);
+            assert_eq!(std::fs::read_to_string(root.join("config.ini")).unwrap(),settings);
+            assert_eq!(olds(&root),1);
+            let cfg=crate::config::Config::parse(settings);
+            assert_eq!(cfg.val("island","idle"),Some("1"));
+            assert_eq!(cfg.val(plugin::ISLE_PREFS,plugin::ISLE_ORDER),Some("calendar,clock"));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     #[test]
     fn install_update_restore() {
         let root = room("flow");
